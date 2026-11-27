@@ -1,0 +1,358 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import Link from 'next/link';
+import { FlowButton } from '@/components/ui/flow-button';
+import Script from 'next/script';
+import { usePathname, useRouter } from 'next/navigation';
+import { AXES, DURATION_MINUTES, MENTOR } from '@/lib/constants';
+import { type Booking, type BookingInput, validateBooking } from '@/lib/booking';
+
+declare global { interface Window { turnstile?: { render:(element:HTMLElement,options:{sitekey:string;callback:(token:string)=>void;'expired-callback'?:()=>void})=>string } } }
+
+const weekdays = ['D', 'S', 'T', 'Q', 'Q', 'S', 'S'];
+const EMPTY_DEMO_BOOKINGS: Booking[] = [];
+const getServerDemoBookings = () => EMPTY_DEMO_BOOKINGS;
+const DEMO_SETTINGS_EVENT = 'mentoria-demo-settings-updated';
+let demoSettingsRaw: string | null | undefined;
+let demoSettingsSnapshot: {availability?:Record<string,string[]>;availabilityOverrides?:Record<string,string[]>;buffer?:number;blockedDates?:string[]}|null = null;
+const getDemoSettings = () => { if(typeof window==='undefined')return null; const raw=localStorage.getItem('mentoria-demo-settings-v1'); if(raw===demoSettingsRaw)return demoSettingsSnapshot; demoSettingsRaw=raw; try{demoSettingsSnapshot=raw?JSON.parse(raw):null}catch{demoSettingsSnapshot=null} return demoSettingsSnapshot; };
+const subscribeDemoSettings = (callback:()=>void) => { if(typeof window==='undefined')return ()=>{}; window.addEventListener(DEMO_SETTINGS_EVENT,callback); return ()=>window.removeEventListener(DEMO_SETTINGS_EVENT,callback); };
+const DEMO_BOOKINGS_EVENT = 'mentoria-demo-bookings-updated';
+let demoBookingsRaw: string | null | undefined;
+let demoBookingsSnapshot: Booking[] = [];
+const getDemoBookings = () => { if(typeof window==='undefined')return []; const raw=localStorage.getItem('mentoria-demo-bookings-v1'); if(raw===demoBookingsRaw)return demoBookingsSnapshot; demoBookingsRaw=raw; try{demoBookingsSnapshot=raw?JSON.parse(raw):[]}catch{demoBookingsSnapshot=[]} return demoBookingsSnapshot; };
+const subscribeDemoBookings = (callback:()=>void) => { if(typeof window==='undefined')return ()=>{}; window.addEventListener(DEMO_BOOKINGS_EVENT,callback); return ()=>window.removeEventListener(DEMO_BOOKINGS_EVENT,callback); };
+const fmtDate = (date: string) => new Date(`${date}T12:00:00-03:00`).toLocaleDateString('pt-BR', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'America/Fortaleza' });
+const weekdayKeyForDate = (date: string) => String(['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].indexOf(new Date(`${date}T12:00:00-03:00`).toLocaleDateString('en-US',{weekday:'short',timeZone:'America/Fortaleza'})));
+
+function Icon({ name }: { name: string }) {
+  return <span aria-hidden="true" className="icon">{name === 'arrow' ? '↗' : name === 'back' ? '←' : name === 'check' ? '✓' : '＋'}</span>;
+}
+
+export default function BookingApp() {
+  const router = useRouter();
+  const isAdmin = usePathname().startsWith('/admin');
+  const [step, setStep] = useState(1);
+  const [month, setMonth] = useState(() => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1); });
+  const [hoursDate, setHoursDate] = useState('');
+  const [date, setDate] = useState('');
+  const [realSlots, setRealSlots] = useState<string[]>([]);
+  const [time, setTime] = useState('');
+  const [format, setFormat] = useState<'online' | 'presencial'>('online');
+  const [priority1, setPriority1] = useState('');
+  const [priority2, setPriority2] = useState('');
+  const [challenge, setChallenge] = useState('');
+  const challengeRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const field = challengeRef.current;
+    if (!field) return;
+    field.style.height = 'auto';
+    field.style.height = `${field.scrollHeight}px`;
+  }, [challenge]);
+  const [fullName, setFullName] = useState('');
+  const [startup, setStartup] = useState('');
+  const [email, setEmail] = useState('');
+  const [whatsapp, setWhatsapp] = useState('');
+  const [privacy, setPrivacy] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [confirmationMessage, setConfirmationMessage] = useState('');
+  const [meetUrl, setMeetUrl] = useState('');
+  const turnstileRef = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState('');
+  const [bookings, setBookings] = useState<Booking[]>([]);
+  const [adminAuth, setAdminAuth] = useState<boolean | null>(null);
+  const [adminLoginPending, setAdminLoginPending] = useState(false);
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminError, setAdminError] = useState('');
+  const [availability, setAvailability] = useState<Record<string,string[]>>({ '1':['09:00-12:00','13:00-17:00'],'2':['09:00-12:00','13:00-17:00'],'3':['09:00-12:00','13:00-17:00'],'4':['09:00-12:00','13:00-17:00'],'5':['09:00-12:00','13:00-17:00'] });
+  const [availabilityOverrides, setAvailabilityOverrides] = useState<Record<string,string[]>>({});
+  const [buffer, setBuffer] = useState(30);
+  const [blockedDates, setBlockedDates] = useState<string[]>([]);
+  const [blockedDateInput, setBlockedDateInput] = useState('');
+  const [settingsMessage, setSettingsMessage] = useState('');
+  const [settingsPending, setSettingsPending] = useState(false);
+  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [settingsLoadError, setSettingsLoadError] = useState('');
+  const [bookingsLoading, setBookingsLoading] = useState(false);
+  const [bookingsLoadError, setBookingsLoadError] = useState('');
+  const [actionPendingId, setActionPendingId] = useState('');
+  const [bookingQuery, setBookingQuery] = useState('');
+  const [bookingView, setBookingView] = useState<'upcoming' | 'all' | 'past'>('upcoming');
+  const [rescheduleTarget, setRescheduleTarget] = useState<Booking | null>(null);
+  const [rescheduleDate, setRescheduleDate] = useState('');
+  const [rescheduleTime, setRescheduleTime] = useState('');
+  const [rescheduleSlots, setRescheduleSlots] = useState<string[]>([]);
+  const [rescheduleSlotsLoading, setRescheduleSlotsLoading] = useState(false);
+  const [reschedulePending, setReschedulePending] = useState(false);
+  const [rescheduleError, setRescheduleError] = useState('');
+  const [googleConnection, setGoogleConnection] = useState<{ configured: boolean; connected: boolean; error?: string; email?: string | null } | null>(null);
+  const [settingsReady, setSettingsReady] = useState(false);
+  const demoMode = process.env.NEXT_PUBLIC_BOOKING_MODE !== 'production';
+  const savedDemoBookings = useSyncExternalStore(subscribeDemoBookings,getDemoBookings,getServerDemoBookings);
+  const records = demoMode ? savedDemoBookings : bookings;
+  const savedDemoSettings = useSyncExternalStore(subscribeDemoSettings,getDemoSettings,()=>null);
+  const effectiveAvailability = demoMode ? (savedDemoSettings?.availability ?? availability) : availability;
+  const effectiveAvailabilityOverrides = demoMode ? (savedDemoSettings?.availabilityOverrides ?? availabilityOverrides) : availabilityOverrides;
+  const effectiveBuffer = demoMode ? (savedDemoSettings?.buffer ?? buffer) : buffer;
+  const effectiveBlockedDates = demoMode && Array.isArray(savedDemoSettings?.blockedDates) ? savedDemoSettings.blockedDates : blockedDates;
+  const confirmedBookings = records.filter(b=>b.status==='confirmed');
+  const todayFortaleza = new Date().toLocaleDateString('en-CA',{timeZone:'America/Fortaleza'});
+  const currentTimeFortaleza = new Date().toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'America/Fortaleza'});
+  const visibleBookings = confirmedBookings.filter(booking=>{
+    const upcoming=booking.date>todayFortaleza||(booking.date===todayFortaleza&&booking.time>=currentTimeFortaleza);
+    const matchesView=bookingView==='all'||(bookingView==='upcoming'?upcoming:!upcoming);
+    const query=bookingQuery.trim().toLocaleLowerCase('pt-BR');
+    const matchesQuery=!query||[booking.startup,booking.fullName,booking.email,booking.whatsapp,fmtDate(booking.date)].some(value=>value.toLocaleLowerCase('pt-BR').includes(query));
+    return matchesView&&matchesQuery;
+  }).sort((a,b)=>bookingView==='past'?(b.date.localeCompare(a.date)||b.time.localeCompare(a.time)):(a.date.localeCompare(b.date)||a.time.localeCompare(b.time)));
+  const availabilityError = [...Object.values(effectiveAvailability),...Object.values(effectiveAvailabilityOverrides)].some(windows=>{
+    const ranges=windows.map(window=>window.split('-').map(value=>{const [hour,minute]=value.split(':').map(Number);return hour*60+minute;}));
+    if(ranges.some(([start,end])=>!Number.isFinite(start)||!Number.isFinite(end)||start>=end))return true;
+    ranges.sort((a,b)=>a[0]-b[0]);
+    return ranges.some((range,index)=>index>0&&range[0]<ranges[index-1][1]);
+  });
+  const [now, setNow] = useState(0);
+
+  useEffect(() => { const timer=window.setTimeout(()=>setNow(Date.now()),0); return ()=>window.clearTimeout(timer); },[]);
+  useEffect(() => { if (isAdmin) fetch('/api/admin/session').then(r=>r.json()).then(d=>setAdminAuth(Boolean(d.authenticated))).catch(()=>setAdminAuth(false)); }, [isAdmin]);
+  useEffect(() => {
+    if (!isAdmin || !adminAuth || demoMode) return;
+    setBookingsLoading(true);
+    setBookingsLoadError('');
+    fetch('/api/admin/bookings').then(async r=>{const d=await r.json();if(!r.ok)throw new Error(d.error||'Não foi possível carregar os agendamentos.');return d;}).then(d=>{
+      if (!Array.isArray(d.bookings)) return;
+      setBookings(d.bookings.map((b: {id:string;start_at:string;full_name:string;startup_name:string;email:string;whatsapp:string;format:'online'|'presencial';priority_1:string;priority_2:string;challenge?:string;status:'confirmed'|'cancelled'})=>({id:b.id,date:b.start_at.slice(0,10),time:new Date(b.start_at).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'America/Fortaleza'}),fullName:b.full_name,startup:b.startup_name,email:b.email,whatsapp:b.whatsapp,format:b.format,priority1:b.priority_1,priority2:b.priority_2,challenge:b.challenge||'',status:b.status,createdAt:'',demo:false})));
+    }).catch(e=>setBookingsLoadError(e instanceof Error?e.message:'Não foi possível carregar os agendamentos.')).finally(()=>setBookingsLoading(false));
+  }, [isAdmin, adminAuth, demoMode]);
+  useEffect(() => {
+    if(!isAdmin||!adminAuth)return;
+    if(demoMode){setSettingsReady(true);return;}
+    setSettingsLoading(true);
+    fetch('/api/admin/settings').then(async r=>{const d=await r.json();if(!r.ok)throw new Error(d.error||'Não foi possível carregar as configurações.');return d;}).then(d=>{if(d.availability){setAvailability(d.availability);setAvailabilityOverrides(d.availability_overrides||{});setBuffer(Number.isInteger(d.session_buffer_minutes)?d.session_buffer_minutes:30);setBlockedDates(d.blocked_dates||[]);}}).catch(e=>{const message=e instanceof Error?e.message:'Não foi possível carregar as configurações.';setSettingsLoadError(message);setSettingsMessage(message);}).finally(()=>{setSettingsLoading(false);setSettingsReady(true);});
+  },[isAdmin,adminAuth,demoMode]);
+  useEffect(() => {
+    if(!isAdmin||!adminAuth)return;
+    fetch('/api/google/status').then(r=>r.json()).then(d=>setGoogleConnection({configured:Boolean(d.configured),connected:Boolean(d.connected),error:typeof d.error==='string'?d.error:undefined,email:typeof d.email==='string'?d.email:null})).catch(()=>setGoogleConnection({configured:false,connected:false,error:'Não foi possível consultar a conexão com o Google.'}));
+  },[isAdmin,adminAuth]);
+  useEffect(() => {
+    if (!date || demoMode) return;
+    fetch(`/api/availability?date=${date}`).then(r=>r.json()).then(d=>setRealSlots(Array.isArray(d.slots)?d.slots:[])).catch(()=>setRealSlots([]));
+  }, [date, demoMode]);
+  const renderTurnstile = () => { if(process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY&&turnstileRef.current&&window.turnstile)window.turnstile.render(turnstileRef.current,{sitekey:process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY,callback:setTurnstileToken,'expired-callback':()=>setTurnstileToken('')}); };
+  const demoSlotsForDate = useCallback((candidate: string) => {
+    if(!now||effectiveBlockedDates.includes(candidate)) return [];
+    const weekdayNames=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+    const weekday=String(weekdayNames.indexOf(new Date(`${candidate}T12:00:00-03:00`).toLocaleDateString('en-US',{weekday:'short',timeZone:'America/Fortaleza'})));
+    const windows=effectiveAvailabilityOverrides[candidate]??effectiveAvailability[weekday]??[]; const output:string[]=[];
+    for(const window of windows){const [from,to]=window.split('-');if(!from||!to)continue;const [fh,fm]=from.split(':').map(Number);const [th,tm]=to.split(':').map(Number);for(let mins=fh*60+fm;mins+60<=th*60+tm;mins+=60+effectiveBuffer){const slot=`${String(Math.floor(mins/60)).padStart(2,'0')}:${String(mins%60).padStart(2,'0')}`;if(new Date(`${candidate}T${slot}:00-03:00`).getTime()>now)output.push(slot);}}
+    return output;
+  },[now,effectiveAvailability,effectiveAvailabilityOverrides,effectiveBuffer,effectiveBlockedDates]);
+  const slots = useMemo(() => date ? (demoMode ? demoSlotsForDate(date).filter(slot => !records.some(b => b.status === 'confirmed' && b.date === date && b.time === slot)) : realSlots) : [], [date, records, demoMode, realSlots, demoSlotsForDate]);
+  const daysInMonth = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate();
+  const firstDay = new Date(month.getFullYear(), month.getMonth(), 1).getDay();
+  const resetBooking = () => {
+    setStep(1);
+    setMonth(new Date(new Date().getFullYear(), new Date().getMonth(), 1));
+    setDate('');
+    setRealSlots([]);
+    setTime('');
+    setFormat('online');
+    setPriority1('');
+    setPriority2('');
+    setChallenge('');
+    setFullName('');
+    setStartup('');
+    setEmail('');
+    setWhatsapp('');
+    setPrivacy(false);
+    setTurnstileToken('');
+    setConfirmationMessage('');
+    setMeetUrl('');
+    setError('');
+    setNow(Date.now());
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+  const updateBookings = (next: Booking[]) => { setBookings(next); if(demoMode){localStorage.setItem('mentoria-demo-bookings-v1',JSON.stringify(next));window.dispatchEvent(new Event(DEMO_BOOKINGS_EVENT));} };
+  const selectAxis = (axisId: string) => {
+    if (priority1 === axisId) {
+      if (priority2) { setPriority1(priority2); setPriority2(axisId); }
+      else setPriority1('');
+      return;
+    }
+    if (priority2 === axisId) { setPriority1(axisId); setPriority2(priority1); return; }
+    if (!priority1) { setPriority1(axisId); return; }
+    setPriority2(axisId);
+  };
+  const selectDate = (day: number) => { const candidate = `${month.getFullYear()}-${String(month.getMonth() + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`; if (candidate >= new Date().toLocaleDateString('en-CA', { timeZone: 'America/Fortaleza' })) { setDate(candidate); setTime(''); } };
+  const submit = async () => {
+    setError('');
+    if (!privacy) return setError('Para continuar, aceite o aviso de privacidade.');
+    const input: BookingInput = { date, time, format, priority1, priority2, challenge, fullName, startup, email, whatsapp };
+    try {
+      if (!demoMode) {
+        const response = await fetch('/api/bookings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...input, idempotencyKey: crypto.randomUUID(), privacy: true, turnstileToken }) });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Não foi possível concluir agora.');
+        setMeetUrl(typeof result.meetUrl==='string'?result.meetUrl:'');setConfirmationMessage(result.emailSent?'O evento foi criado e a confirmação foi enviada para o seu e-mail.':'O evento foi criado. A confirmação por e-mail será enviada após configurar o serviço de e-mail.'); setStep(4); return;
+      }
+      validateBooking(input, records, demoSlotsForDate(date));
+      const booking: Booking = { ...input, id: crypto.randomUUID(), status: 'confirmed', createdAt: new Date().toISOString(), demo: true };
+      updateBookings([...records, booking]);
+      setStep(4);
+    } catch (e) { setError(e instanceof Error ? e.message : 'Não foi possível concluir.'); }
+  };
+  const cancel = async (id: string) => {
+    const booking=records.find(item=>item.id===id);if(!booking)return;
+    if(!window.confirm(`Cancelar a mentoria de ${booking.startup} em ${fmtDate(booking.date)} às ${booking.time}?`))return;
+    setActionPendingId(id);setError('');
+    try {
+      if (!demoMode) { const response = await fetch('/api/admin/bookings',{method:'DELETE',headers:{'content-type':'application/json'},body:JSON.stringify({id})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Falha ao cancelar.');setBookings(current=>current.map(b=>b.id===id?{...b,status:'cancelled'}:b));return; }
+      updateBookings(records.map(b => b.id === id ? { ...b, status: 'cancelled' } : b));
+    } catch(e) { setError(e instanceof Error?e.message:'Falha ao cancelar.'); }
+    finally { setActionPendingId(''); }
+  };
+  const startReschedule = (booking: Booking) => {setRescheduleTarget(booking);setRescheduleDate(booking.date);setRescheduleTime(booking.time);setRescheduleError('');};
+  useEffect(() => {
+    if(!rescheduleTarget||!rescheduleDate){setRescheduleSlots([]);setRescheduleSlotsLoading(false);return;}
+    let active=true;
+    setRescheduleSlotsLoading(true);
+    if(demoMode){const available=demoSlotsForDate(rescheduleDate).filter(slot=>!records.some(item=>item.id!==rescheduleTarget.id&&item.status==='confirmed'&&item.date===rescheduleDate&&item.time===slot));if(rescheduleDate===rescheduleTarget.date&&!available.includes(rescheduleTarget.time))available.push(rescheduleTarget.time);if(active){setRescheduleSlots(available.sort());setRescheduleSlotsLoading(false);}}
+    else {setRescheduleSlots([]);fetch(`/api/availability?date=${rescheduleDate}`).then(async r=>{const d=await r.json();if(!r.ok)throw new Error(d.error||'Falha ao consultar disponibilidade.');return d;}).then(d=>{if(!active)return;const available=Array.isArray(d.slots)?d.slots:[];if(rescheduleDate===rescheduleTarget.date&&!available.includes(rescheduleTarget.time))available.push(rescheduleTarget.time);setRescheduleSlots(available.sort());}).catch(e=>{if(active)setRescheduleError(e instanceof Error?e.message:'Não foi possível carregar os horários desta data.');}).finally(()=>{if(active)setRescheduleSlotsLoading(false);});}
+    return()=>{active=false;};
+  },[rescheduleTarget,rescheduleDate,demoMode,demoSlotsForDate,records]);
+  const reschedule = async () => {
+    if(!rescheduleTarget||!rescheduleDate||!rescheduleTime)return;
+    setReschedulePending(true);setRescheduleError('');
+    try {
+      if(!demoMode){const response=await fetch('/api/admin/bookings',{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({id:rescheduleTarget.id,date:rescheduleDate,time:rescheduleTime})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Falha ao reagendar.');}
+      updateBookings(records.map(b=>b.id===rescheduleTarget.id?{...b,date:rescheduleDate,time:rescheduleTime}:b));setRescheduleTarget(null);
+    } catch(e) { setRescheduleError(e instanceof Error?e.message:'Falha ao reagendar.'); }
+    finally { setReschedulePending(false); }
+  };
+  const saveSettings = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault(); setSettingsMessage('');if(availabilityError){setSettingsMessage('Revise os intervalos: o início precisa vir antes do fim e os horários do mesmo dia não podem se sobrepor.');return;}setSettingsPending(true);
+    try {
+      const schedule=Object.fromEntries(Object.entries(effectiveAvailability).filter(([,windows])=>windows.length>0));
+      const response=await fetch('/api/admin/settings',{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({availability:schedule,availability_overrides:effectiveAvailabilityOverrides,session_buffer_minutes:effectiveBuffer,blocked_dates:effectiveBlockedDates})});
+      const data=await response.json();if(!response.ok)throw new Error(data.error||'Não foi possível salvar.');
+      if(demoMode){localStorage.setItem('mentoria-demo-settings-v1',JSON.stringify({availability:schedule,availabilityOverrides:effectiveAvailabilityOverrides,buffer:effectiveBuffer,blockedDates:effectiveBlockedDates}));demoSettingsRaw=undefined;window.dispatchEvent(new Event(DEMO_SETTINGS_EVENT));}
+      setAvailability(schedule);setSettingsMessage(demoMode?'Horários salvos neste navegador.':'Horários salvos.');
+    } catch(e) { setSettingsMessage(`Não foi possível salvar: ${e instanceof Error?e.message:'erro desconhecido.'}`); }
+    finally { setSettingsPending(false); }
+  };
+  const updateAvailabilityOverrides = (next:Record<string,string[]>) => {
+    setSettingsMessage('');
+    setAvailabilityOverrides(next);
+    if(demoMode){localStorage.setItem('mentoria-demo-settings-v1',JSON.stringify({availability:effectiveAvailability,availabilityOverrides:next,buffer:effectiveBuffer,blockedDates:effectiveBlockedDates}));demoSettingsRaw=undefined;window.dispatchEvent(new Event(DEMO_SETTINGS_EVENT));}
+  };
+  const getDateWindows = (selectedDate:string) => effectiveAvailabilityOverrides[selectedDate]??effectiveAvailability[weekdayKeyForDate(selectedDate)]??[];
+  const updateDayWindow = (selectedDate:string,index:number,part:0|1,value:string) => {
+    const windows=[...getDateWindows(selectedDate)];
+    const range=(windows[index]||'09:00-17:00').split('-');
+    range[part]=value;
+    windows[index]=`${range[0]||'09:00'}-${range[1]||'17:00'}`;
+    updateAvailabilityOverrides({...effectiveAvailabilityOverrides,[selectedDate]:windows});
+  };
+  const removeDayWindow = (selectedDate:string,index:number) => updateAvailabilityOverrides({...effectiveAvailabilityOverrides,[selectedDate]:getDateWindows(selectedDate).filter((_,i)=>i!==index)});
+  const addDayWindow = (selectedDate:string) => {
+    const windows=getDateWindows(selectedDate);
+    if(windows.length>=4)return;
+    updateAvailabilityOverrides({...effectiveAvailabilityOverrides,[selectedDate]:[...windows,'09:00-12:00']});
+  };
+  const hoursDayLabel = hoursDate ? fmtDate(hoursDate).replace(/^./,letter=>letter.toLocaleUpperCase('pt-BR')) : '';
+  const hoursWindows = hoursDate ? getDateWindows(hoursDate) : [];
+  const hoursCalendarDays = new Date(month.getFullYear(),month.getMonth()+1,0).getDate();
+  const hoursCalendarOffset = new Date(month.getFullYear(),month.getMonth(),1).getDay();
+  const changeBuffer=(value:number)=>{setSettingsMessage('');setBuffer(value);if(demoMode){localStorage.setItem('mentoria-demo-settings-v1',JSON.stringify({availability:effectiveAvailability,availabilityOverrides:effectiveAvailabilityOverrides,buffer:value,blockedDates:effectiveBlockedDates}));demoSettingsRaw=undefined;window.dispatchEvent(new Event(DEMO_SETTINGS_EVENT));}};
+  const changeBlockedDates=(dates:string[])=>{setSettingsMessage('');setBlockedDates(dates);if(demoMode){localStorage.setItem('mentoria-demo-settings-v1',JSON.stringify({availability:effectiveAvailability,availabilityOverrides:effectiveAvailabilityOverrides,buffer:effectiveBuffer,blockedDates:dates}));demoSettingsRaw=undefined;window.dispatchEvent(new Event(DEMO_SETTINGS_EVENT));}};
+  const login = async (event: React.FormEvent<HTMLFormElement>) => { event.preventDefault(); setAdminError('');setAdminLoginPending(true);try{const response = await fetch('/api/admin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:adminPassword})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Não foi possível entrar.');setAdminAuth(true);setAdminPassword('');}catch(e){setAdminError(e instanceof Error?e.message:'Não foi possível entrar.');}finally{setAdminLoginPending(false);} };
+  const connectGoogle = () => { const link=document.createElement('a'); link.href='/api/google/start'; document.body.appendChild(link); link.click(); link.remove(); };
+
+  if (isAdmin && adminAuth === null) return <main className="min-h-screen"><div className="admin-loading session-loading" role="status">Verificando acesso ao painel…</div></main>;
+  if (isAdmin && !adminAuth) return <main className="min-h-screen"><header className="topbar"><Link className="wordmark" href="/">METRO <span>MENTORIA</span></Link></header><div className="demo-banner"><span className="demo-dot"/> Área administrativa protegida</div><section className="login-wrap"><Link href="/" className="back-link"><Icon name="back"/> Voltar ao agendamento</Link><p className="overline">ACESSO DO MENTOR</p><h1>Entre para gerenciar.</h1><p className="intro">A área administrativa é restrita a Humberto.</p><form onSubmit={login} className="login-form"><label className="field-label">Senha de administração<input autoComplete="current-password" type="password" value={adminPassword} onChange={e=>setAdminPassword(e.target.value)} required/></label>{adminError&&<p className="form-error" role="alert">{adminError}</p>}<FlowButton variant="brand" type="submit" text={adminLoginPending?'Entrando…':'Entrar'} disabled={adminLoginPending} /></form></section></main>;
+  return <main className="min-h-screen">
+    {!isAdmin && <div className="demo-banner booking-demo-banner"><span className="demo-dot" />{demoMode ? 'Demonstração · horários fictícios · nenhuma reserva será enviada' : 'Agendamento online · America/Fortaleza'}</div>}
+    {isAdmin && <><header className="topbar"><Link className="wordmark" href="/">METRO <span>MENTORIA</span></Link><nav><Link href="/">Ver agendamento <Icon name="arrow" /></Link></nav></header><div className="demo-banner"><span className="demo-dot" />{demoMode ? 'Demonstração · horários fictícios · nenhuma reserva será enviada' : 'Agendamento online · America/Fortaleza'}</div></>}
+    {isAdmin ? <section className="admin-wrap">
+      <div className="admin-heading">
+        <div><p className="overline">PAINEL DO MENTOR</p><h1>Agendamentos</h1><p className="intro">Gerencie as sessões da mentoria.</p></div>
+        <div className="admin-actions">
+          <div className="google-connection"><FlowButton variant="outline" text={googleConnection?.connected ? 'Google Agenda conectado' : 'Conectar Google Agenda'} disabled={!googleConnection?.configured || googleConnection.connected} title={!googleConnection?.configured ? 'Configure a integração do Google Calendar para ativar este recurso.' : undefined} onClick={connectGoogle} /><span role="status">{googleConnection?.error|| (googleConnection?.connected?`Eventos sincronizados${googleConnection.email?` com ${googleConnection.email}`:''}.`:googleConnection?.configured?'Conecte a conta que receberá os eventos.':'Configure as credenciais Google no ambiente de produção para ativar a sincronização.')}</span></div>
+          <FlowButton variant="outline" text="Sair" onClick={async()=>{try{await fetch('/api/admin/logout',{method:'POST'});}finally{setAdminAuth(false);}}} />
+        </div>
+      </div>
+      <div className={`admin-state ${demoMode?'is-demo':'is-live'}`} role="status"><span className="status-dot" />{demoMode?'Demonstração: reservas e configurações ficam salvas somente neste navegador.':'Produção · agenda em America/Fortaleza'}</div>
+      <div className="admin-toolbar"><h2>{visibleBookings.length} {bookingView==='past'?'sessões passadas':bookingView==='all'?'sessões encontradas':'próximas sessões'}</h2></div>
+      <div className="booking-filters">
+        <label className="booking-search">Buscar reservas<input type="search" value={bookingQuery} onChange={e=>setBookingQuery(e.target.value)} placeholder="Startup, nome ou e-mail" /></label>
+        <label className="booking-period">Período<select value={bookingView} onChange={e=>setBookingView(e.target.value as 'upcoming'|'all'|'past')}><option value="upcoming">Próximas</option><option value="all">Todas</option><option value="past">Passadas</option></select></label>
+      </div>
+      {error&&<p className="form-error" role="alert">{error}</p>}
+      {bookingsLoading ? <div className="admin-loading" role="status">Carregando agendamentos…</div> : bookingsLoadError ? <div className="admin-loading is-error" role="alert"><p>{bookingsLoadError}</p><FlowButton variant="outline" text="Tentar novamente" onClick={()=>window.location.reload()}/></div> : visibleBookings.length===0 ? <div className="empty-state"><p>{confirmedBookings.length===0?'Nenhuma mentoria agendada':'Nenhuma reserva neste filtro'}</p><span>{demoMode?'As reservas de demonstração aparecem somente neste navegador.':'Quando houver sessões correspondentes, elas aparecerão aqui.'}</span></div> : <div className="booking-list">{visibleBookings.map(b=><article className="admin-booking" key={b.id}><div className="booking-date"><strong>{new Date(`${b.date}T12:00:00-03:00`).getDate()}</strong><span>{new Date(`${b.date}T12:00:00-03:00`).toLocaleDateString('pt-BR',{month:'short',timeZone:'America/Fortaleza'})}</span></div><div className="booking-info"><h3>{b.startup}</h3><p>{b.fullName} · {b.email}</p><p>{fmtDate(b.date)} às {b.time} · {b.format==='online'?'Online':'Presencial'}</p><small>{AXES.find(a=>a.id===b.priority1)?.title} / {AXES.find(a=>a.id===b.priority2)?.title}</small></div><div className="booking-actions"><FlowButton variant="outline" text={actionPendingId===b.id?'Aguarde…':'Reagendar'} disabled={actionPendingId===b.id} onClick={()=>startReschedule(b)} /><FlowButton variant="outline" text={actionPendingId===b.id?'Aguarde…':'Cancelar'} disabled={actionPendingId===b.id} onClick={()=>cancel(b.id)} /></div></article>)}</div>}
+      <section className="admin-settings"><h2>Disponibilidade</h2><p>Fuso horário America/Fortaleza · sessões de 60 minutos.</p>
+        {settingsLoading||!settingsReady ? <div className="admin-loading" role="status">Carregando disponibilidade…</div> : settingsLoadError ? <div className="admin-loading is-error" role="alert"><p>{settingsLoadError}</p><FlowButton variant="outline" text="Tentar novamente" onClick={()=>window.location.reload()}/></div> : <form className="settings-form" onSubmit={saveSettings}>
+          <div className="admin-hours-layout">
+            <section className="admin-hours-calendar" aria-label="Calendário de disponibilidade">
+              <div className="admin-hours-calendar-head"><h3>{month.toLocaleDateString('pt-BR',{month:'long',year:'numeric'})}</h3><div><button type="button" aria-label="Mês anterior" disabled={settingsPending} onClick={()=>setMonth(new Date(month.getFullYear(),month.getMonth()-1,1))}>‹</button><button type="button" aria-label="Próximo mês" disabled={settingsPending} onClick={()=>setMonth(new Date(month.getFullYear(),month.getMonth()+1,1))}>›</button></div></div>
+              <div className="admin-hours-calendar-grid">
+                {weekdays.map((day,index)=><span className="admin-hours-weekday" key={`${day}-${index}`}>{day}</span>)}
+                {Array.from({length:hoursCalendarOffset},(_,index)=><span aria-hidden="true" key={`hours-blank-${index}`} />)}
+                {Array.from({length:hoursCalendarDays},(_,index)=>{const day=index+1;const candidate=`${month.getFullYear()}-${String(month.getMonth()+1).padStart(2,'0')}-${String(day).padStart(2,'0')}`;const hasAvailability=(effectiveAvailabilityOverrides[candidate]??effectiveAvailability[weekdayKeyForDate(candidate)]??[]).length>0;return <button type="button" key={candidate} aria-pressed={hoursDate===candidate} aria-label={`${day} de ${month.toLocaleDateString('pt-BR',{month:'long'})}${hasAvailability?', possui horários cadastrados':''}`} className={`admin-hours-day ${hoursDate===candidate?'selected':''} ${hasAvailability?'has-availability':''}`} disabled={settingsPending} onClick={()=>setHoursDate(candidate)}><span>{day}</span>{hasAvailability&&<span className="admin-hours-day-indicator" aria-hidden="true"/>}</button>;})}
+              </div>
+              <p className="admin-hours-timezone">America/Fortaleza · sessões de 60 minutos</p>
+            </section>
+            <section className="admin-hours-editor" aria-live="polite">
+              {hoursDate ? <>
+                <div className="admin-hours-editor-heading"><p>{hoursDayLabel}</p><h3>Horários de atendimento</h3></div>
+                {hoursWindows.length ? <div className="admin-hours-intervals" aria-label={`Intervalos de ${hoursDayLabel}`}>
+                  {hoursWindows.map((window,index)=>{const [start,end]=window.split('-');const weekdayName=new Date(`${hoursDate}T12:00:00-03:00`).toLocaleDateString('pt-BR',{weekday:'long',timeZone:'America/Fortaleza'});return <div className="admin-hours-interval" key={`${hoursDate}-${index}`}>
+                    <label><span>Início</span><input aria-label={`${weekdayName}, intervalo ${index+1}, início`} type="time" value={start} disabled={settingsPending} onChange={event=>updateDayWindow(hoursDate,index,0,event.target.value)}/></label>
+                    <label><span>Fim</span><input aria-label={`${weekdayName}, intervalo ${index+1}, fim`} type="time" value={end} disabled={settingsPending} onChange={event=>updateDayWindow(hoursDate,index,1,event.target.value)}/></label>
+                    <button type="button" className="remove-window" aria-label={`Remover intervalo de ${weekdayName}, das ${start} às ${end}`} disabled={settingsPending} onClick={()=>removeDayWindow(hoursDate,index)}><svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><path d="M4.5 6h11M8 6V4.5h4V6m-6.5 0 .7 10h7.6l.7-10M8 9v4m4-4v4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg></button>
+                  </div>;})}
+                </div> : <p className="admin-hours-empty">Sem horários cadastrados</p>}
+                <div className="admin-hours-actions"><button type="button" className="add-window" disabled={settingsPending||hoursWindows.length>=4} onClick={()=>addDayWindow(hoursDate)}>＋ Adicionar horário</button><FlowButton variant="brand" type="submit" text={settingsPending?'Salvando…':'Salvar horários'} disabled={settingsPending||settingsLoading||availabilityError}/></div>
+                {hoursDate&&settingsMessage&&<p className={`admin-hours-message ${settingsMessage.includes('Não foi possível')||settingsMessage.includes('Revise')?'is-error':'is-success'}`} role="status">{settingsMessage}</p>}
+              </> : <div className="admin-hours-empty-state"><p>Selecione uma data para ver e editar os horários</p></div>}
+            </section>
+          </div>
+          <div className="settings-fields"><label className="field-label">Intervalo entre sessões<select disabled={settingsPending} value={effectiveBuffer} onChange={e=>changeBuffer(Number(e.target.value))}><option value={0}>Sem intervalo</option><option value={15}>15 minutos</option><option value={30}>30 minutos</option><option value={45}>45 minutos</option><option value={60}>60 minutos</option><option value={90}>90 minutos</option><option value={120}>120 minutos</option></select></label></div>
+          <div className="blocked-control"><label className="field-label">Bloquear data<input disabled={settingsPending} type="date" min={todayFortaleza} value={blockedDateInput} onChange={e=>setBlockedDateInput(e.target.value)}/></label><FlowButton variant="outline" text="Adicionar bloqueio" disabled={settingsPending||!blockedDateInput||effectiveBlockedDates.includes(blockedDateInput)} onClick={()=>{if(blockedDateInput&&!effectiveBlockedDates.includes(blockedDateInput))changeBlockedDates([...effectiveBlockedDates,blockedDateInput]);setBlockedDateInput('')}} /></div>
+          {effectiveBlockedDates.length>0&&<ul className="blocked-list">{[...effectiveBlockedDates].sort().map(d=><li key={d}>{fmtDate(d)} <button type="button" disabled={settingsPending} onClick={()=>changeBlockedDates(effectiveBlockedDates.filter(item=>item!==d))}>Remover</button></li>)}</ul>}
+          {availabilityError&&<p className="settings-message is-error" role="alert">Há intervalos inválidos ou sobrepostos. Ajuste os horários antes de salvar.</p>}
+          {!hoursDate&&settingsMessage&&<p className={`settings-message ${settingsMessage.includes('Não foi possível')||settingsMessage.includes('Revise')?'is-error':'is-success'}`} role="status">{settingsMessage}</p>}
+          <FlowButton variant="brand" type="submit" text={settingsPending?'Salvando…':'Salvar disponibilidade'} disabled={settingsPending||settingsLoading||availabilityError}/>
+        </form>}
+      </section>
+      {rescheduleTarget&&<div className="admin-modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget&&!reschedulePending)setRescheduleTarget(null);}}><section className="admin-modal" role="dialog" aria-modal="true" aria-labelledby="reschedule-title"><button type="button" className="modal-close" aria-label="Fechar" disabled={reschedulePending} onClick={()=>setRescheduleTarget(null)}>×</button><p className="overline">ALTERAR AGENDAMENTO</p><h2 id="reschedule-title">{rescheduleTarget.startup}</h2><p>Escolha uma nova data e um horário disponível.</p><label className="field-label">Data<input disabled={reschedulePending} type="date" min={todayFortaleza} value={rescheduleDate} onChange={e=>{setRescheduleDate(e.target.value);setRescheduleTime('');setRescheduleError('');}}/></label><fieldset className="reschedule-slots"><legend>Horários disponíveis</legend>{rescheduleSlotsLoading?<p role="status">Consultando horários…</p>:rescheduleSlots.length?rescheduleSlots.map(slot=><button type="button" key={slot} aria-pressed={rescheduleTime===slot} className={rescheduleTime===slot?'selected':''} disabled={reschedulePending} onClick={()=>setRescheduleTime(slot)}>{slot}</button>):<p>{rescheduleDate?'Nenhum horário disponível nesta data.':'Escolha uma data.'}</p>}</fieldset>{rescheduleError&&<p className="form-error" role="alert">{rescheduleError}</p>}<div className="modal-actions"><FlowButton variant="outline" text="Voltar" disabled={reschedulePending} onClick={()=>setRescheduleTarget(null)}/><FlowButton variant="brand" text={reschedulePending?'Salvando…':'Confirmar novo horário'} disabled={reschedulePending||rescheduleSlotsLoading||!rescheduleTime} onClick={reschedule}/></div></section></div>}
+    </section> : <section className="booking-wrap">
+      <div className="page-intro"><div><p className="overline">PARTEC / UFC</p><h1>{step === 4 ? 'Agendamento confirmado.' : 'Agende sua mentoria.'}</h1><p className="intro">Uma conversa estratégica com {MENTOR}.<br />Para startups e spin-offs incubadas no PARTEC/UFC.</p></div><div className="mentor-mark" aria-label="Sem fotografia disponível">HM</div></div>
+      {step < 4 && <div className="steps">{['Data e horário', 'Eixos', 'Seus dados'].map((label,i)=><div className={`step ${step===i+1?'active':''} ${step>i+1?'done':''}`} key={label}><span>{step>i+1?'✓':i+1}</span>{label}</div>)}</div>}
+      {step===1 && <div className="step-content">
+        <div className="step-title"><h2>Quando podemos conversar?</h2><span className="duration"><span aria-hidden="true">◷</span> 60 min</span></div>
+        <div className="schedule-grid">
+          <div className="calendar">
+            <div className="calendar-head"><h3>{month.toLocaleDateString('pt-BR',{month:'long',year:'numeric'})}</h3><div><button aria-label="Mês anterior" onClick={()=>setMonth(new Date(month.getFullYear(),month.getMonth()-1,1))}>‹</button><button aria-label="Próximo mês" onClick={()=>setMonth(new Date(month.getFullYear(),month.getMonth()+1,1))}>›</button></div></div>
+            <div className="calendar-grid">
+              {weekdays.map((d,i)=><span className="weekday" key={`${d}${i}`}>{d}</span>)}
+              {Array.from({length:firstDay},(_,i)=><span key={`blank${i}`} />)}
+              {Array.from({length:daysInMonth},(_,i)=>{const n=i+1;const candidate=`${month.getFullYear()}-${String(month.getMonth()+1).padStart(2,'0')}-${String(n).padStart(2,'0')}`;const enabled=now>0&&candidate>=new Date(now).toLocaleDateString('en-CA',{timeZone:'America/Fortaleza'})&&(demoMode?demoSlotsForDate(candidate).length>0:true);return <button className={`day ${date===candidate?'selected':''}`} disabled={!enabled} key={n} onClick={()=>selectDate(n)}>{n}</button>})}
+            </div>
+            <p className="calendar-timezone muted">Horário de Fortaleza (GMT−3)</p>
+          </div>
+          <div className="slots-panel">
+            <h3>{date?fmtDate(date):'Selecione uma data'}</h3>
+            {date ? <><p className="availability-label">Horários disponíveis</p>{slots.length ? <div className="slots">{slots.map(slot=><button className={`slot ${time===slot?'selected':''}`} key={slot} onClick={()=>setTime(slot)}>{slot}</button>)}</div> : <p className="muted">Não há horários livres nesta data.</p>}</> : <p className="muted initial-date-hint">Escolha um dia no calendário para ver os horários disponíveis.</p>}
+            <div className="format-choice"><span>Formato</span><button className={format==='online'?'chosen':''} onClick={()=>setFormat('online')}><span className="radio-mark" aria-hidden="true"/>Online</button><button className={format==='presencial'?'chosen':''} onClick={()=>setFormat('presencial')}><span className="radio-mark" aria-hidden="true"/>Presencial</button></div>
+            <FlowButton variant="brand" className="schedule-continue" text="Continuar" disabled={!date||!time} onClick={()=>setStep(2)} />
+          </div>
+        </div>
+      </div>}
+      {step===2 && <div className="step-content axis-step" style={{borderTop: 0}}><div className="step-title"><div><h2>O que é mais importante agora?</h2></div></div><p className="section-hint">Escolha dois eixos para orientar a conversa. O primeiro será o principal; o segundo, complementar.</p><div className="axis-picker"><div className="axis-picker-heading"><span>Os cinco eixos da mentoria</span><span>{priority1&&priority2?'2 selecionados':priority1?'1 de 2 selecionado':'Selecione 2'}</span></div><div className="axis-cards">{AXES.map((axis,i)=>{const rank=priority1===axis.id?1:priority2===axis.id?2:0;const priorityLabel=rank===1?'Eixo principal':rank===2?'Eixo complementar':'Não selecionado';return <button type="button" key={axis.id} aria-pressed={rank>0} aria-label={`${axis.title}. ${priorityLabel}`} onClick={()=>selectAxis(axis.id)} className={`axis-card ${rank?'axis-card-selected':''} ${rank===1?'axis-card-primary':''}`}><span className="axis-card-number">0{i+1}</span><span className="axis-card-title">{axis.title}</span><span className="axis-card-rank">{rank?`0${rank}`:'＋'}</span><span className="axis-card-state">{rank===1?'Principal':rank===2?'Complementar':'Selecionar eixo'}</span></button>})}<label className="field-label challenge-field"><span className="field-label-heading"><span>Conte um pouco sobre seu principal desafio</span><span>Opcional</span></span><textarea ref={challengeRef} value={challenge} onChange={e=>setChallenge(e.target.value)} maxLength={500} placeholder="O que você gostaria de levar desta conversa?" rows={3}/></label></div><p className="axis-picker-note">Toque em um eixo selecionado para trocar sua prioridade.</p></div><div className="step-actions sticky-actions"><FlowButton variant="outline" text="Voltar" onClick={()=>setStep(1)} /><FlowButton variant="brand" text="Continuar" disabled={!priority1||!priority2} onClick={()=>setStep(3)} /></div></div>}
+      {step===3 && <div className="step-content"><div className="step-title"><div><h2>Seus dados para confirmar.</h2></div></div><div className="confirm-layout"><div className="form-grid"><label className="field-label">Nome completo<input value={fullName} onChange={e=>setFullName(e.target.value)} autoComplete="name" required/></label><label className="field-label">Nome da startup<input value={startup} onChange={e=>setStartup(e.target.value)} autoComplete="organization" required/></label><label className="field-label">E-mail<input type="email" value={email} onChange={e=>setEmail(e.target.value)} autoComplete="email" required/></label><label className="field-label">WhatsApp<input type="tel" value={whatsapp} onChange={e=>setWhatsapp(e.target.value)} autoComplete="tel" placeholder="(85) 99999-9999" required/></label><label className="privacy-check"><input type="checkbox" checked={privacy} onChange={e=>setPrivacy(e.target.checked)}/><span>Li e aceito o <Link href="/privacidade" target="_blank">aviso de privacidade</Link> e autorizo o uso dos meus dados para organizar esta mentoria.</span></label>{process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY&&<div className="captcha-field"><Script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" strategy="afterInteractive" onReady={renderTurnstile}/><div ref={turnstileRef}/></div>}</div><aside className="summary summary-columns"><p className="overline">RESUMO</p><div className="summary-booking"><h3>{MENTOR}</h3><p>{fmtDate(date)} às {time}</p><p>{DURATION_MINUTES} minutos · {format==='online'?'Online':'Presencial'}</p><hr/><small>PRIORIDADE 1</small><p>{AXES.find(a=>a.id===priority1)?.title}</p><small>PRIORIDADE 2</small><p>{AXES.find(a=>a.id===priority2)?.title}</p></div><div className="summary-user"><small>SEUS DADOS</small><p><strong>Nome:</strong> {fullName || '—'}</p><p><strong>Startup:</strong> {startup || '—'}</p><p><strong>E-mail:</strong> {email || '—'}</p><p><strong>WhatsApp:</strong> {whatsapp || '—'}</p></div></aside></div>{error&&<p className="form-error" role="alert">{error}</p>}<div className="step-actions"><FlowButton variant="outline" text="Voltar" onClick={()=>setStep(2)} /><FlowButton variant="brand" text="Confirmar agendamento" onClick={submit} /></div><p className="privacy-note">Seus dados serão usados somente para organizar esta mentoria.</p></div>}
+      {step===4 && <div className="step-content success"><div className="success-icon"><Icon name="check"/></div><h2>Obrigado, {fullName.split(' ')[0]}.</h2><p>{demoMode?'Seu horário foi registrado somente nesta demonstração. Nenhum evento foi criado nem e-mail enviado.':confirmationMessage}</p>{meetUrl&&<p><a className="meet-link" href={meetUrl} target="_blank" rel="noreferrer">Abrir Google Meet ↗</a></p>}<div className="summary success-summary"><h3>{MENTOR}</h3><p>{fmtDate(date)} às {time} · 60 minutos</p><p>{format==='online'?'Online':'Presencial'}</p></div><FlowButton variant="brand" text="Voltar ao início" onClick={resetBooking} /></div>}
+      <footer className="site-footer"><span>PARTEC · UFC</span><span>Mentoria para startups e spin-offs incubadas</span><Link href="/privacidade">Privacidade</Link></footer>
+    </section>}
+  </main>;
+}
