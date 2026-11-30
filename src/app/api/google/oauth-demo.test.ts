@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => {
 
 vi.mock('@/lib/admin-auth', () => ({
   hasAdminSession: (request: NextRequest) => request.cookies.get('mentoria_admin')?.value === 'valid',
+  getPublicAppUrl: (path: string) => process.env.APP_URL ? new URL(path, process.env.APP_URL) : null,
 }));
 
 vi.mock('@/lib/integrations', () => ({
@@ -53,6 +54,7 @@ describe('Google Calendar OAuth in demo mode', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     process.env.BOOKING_MODE = 'demo';
+    process.env.APP_URL = 'https://agenda.metrodesign.com.br';
     process.env.GOOGLE_CLIENT_ID = 'test-client-id';
     process.env.GOOGLE_CLIENT_SECRET = 'test-client-secret';
     process.env.GOOGLE_REDIRECT_URI = 'https://agenda.test/api/google/callback';
@@ -70,10 +72,10 @@ describe('Google Calendar OAuth in demo mode', () => {
     const state = start.cookies.get('google_oauth_state')?.value;
     expect(state).toMatch(/^[0-9a-f]{64}$/);
 
-    const callback = await completeOAuth(new NextRequest(`https://agenda.test/api/google/callback?code=authorization-code&state=${state}`, {
+    const callback = await completeOAuth(new NextRequest(`http://127.0.0.1:3100/api/google/callback?code=authorization-code&state=${state}`, {
       headers: { cookie: `mentoria_admin=valid; google_oauth_state=${state}` },
     }));
-    expect(callback.headers.get('location')).toBe('https://agenda.test/admin?connected=1');
+    expect(callback.headers.get('location')).toBe('https://agenda.metrodesign.com.br/admin?connected=1');
     expect(mocks.upsert).toHaveBeenCalledWith(expect.objectContaining({ encrypted_refresh_token: 'encrypted:refresh-token' }));
 
     const bookingResponse = await createBooking(new NextRequest('https://agenda.test/api/bookings', { method: 'POST', body: '{}' }));

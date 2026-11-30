@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import { COOKIE, hasAdminSession, hasSameOrigin, issueAdminSession } from './admin-auth';
+import { COOKIE, getPublicAppUrl, hasAdminSession, hasSameOrigin, issueAdminSession } from './admin-auth';
 import { POST as login } from '@/app/api/admin/login/route';
 
 describe('admin session and CSRF protections', () => {
   beforeEach(() => {
     process.env.ADMIN_SESSION_SECRET = 'session-secret-for-tests-32-chars';
+    vi.stubEnv('APP_URL', 'https://agenda.test/application/path');
   });
 
   it('accepts a valid signed admin session and rejects invalid or missing sessions', () => {
@@ -20,13 +21,29 @@ describe('admin session and CSRF protections', () => {
   });
 
   it('accepts only same-origin mutation requests', () => {
-    const sameOrigin = new NextRequest('https://agenda.test/api/admin/settings', { headers: { origin: 'https://agenda.test' } });
-    const foreignOrigin = new NextRequest('https://agenda.test/api/admin/settings', { headers: { origin: 'https://attacker.test' } });
-    const missingOrigin = new NextRequest('https://agenda.test/api/admin/settings');
+    const proxiedRequest = new NextRequest('http://127.0.0.1:3100/api/admin/settings', { headers: { origin: 'https://agenda.test' } });
+    const maliciousOrigin = new NextRequest('http://127.0.0.1:3100/api/admin/settings', { headers: { origin: 'https://agenda.test.attacker.test' } });
+    const missingOrigin = new NextRequest('http://127.0.0.1:3100/api/admin/settings');
+    const invalidOrigin = new NextRequest('http://127.0.0.1:3100/api/admin/settings', { headers: { origin: 'not a URL' } });
 
-    expect(hasSameOrigin(sameOrigin)).toBe(true);
-    expect(hasSameOrigin(foreignOrigin)).toBe(false);
+    expect(hasSameOrigin(proxiedRequest)).toBe(true);
+    expect(hasSameOrigin(maliciousOrigin)).toBe(false);
     expect(hasSameOrigin(missingOrigin)).toBe(false);
+    expect(hasSameOrigin(invalidOrigin)).toBe(false);
+  });
+
+  it('rejects same-origin requests when APP_URL is missing or invalid', () => {
+    const request = new NextRequest('http://127.0.0.1:3100/api/admin/settings', { headers: { origin: 'https://agenda.test' } });
+    vi.stubEnv('APP_URL', '');
+    expect(hasSameOrigin(request)).toBe(false);
+    vi.stubEnv('APP_URL', 'https://user:password@agenda.test');
+    expect(hasSameOrigin(request)).toBe(false);
+  });
+
+  it('builds OAuth return URLs from the trusted public APP_URL', () => {
+    expect(getPublicAppUrl('/admin?connected=1')?.href).toBe('https://agenda.test/admin?connected=1');
+    vi.stubEnv('APP_URL', 'invalid URL');
+    expect(getPublicAppUrl('/admin?connected=1')).toBeNull();
   });
 
   it('sets the admin session cookie with Lax, HttpOnly and an eight-hour expiry', async () => {
