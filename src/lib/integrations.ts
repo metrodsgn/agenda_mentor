@@ -15,6 +15,18 @@ export function getGoogleOAuth() {
   return new google.auth.OAuth2(GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI);
 }
 
+export function isGoogleCalendarConfigured() {
+  return Boolean(
+    process.env.GOOGLE_CLIENT_ID &&
+    process.env.GOOGLE_CLIENT_SECRET &&
+    process.env.GOOGLE_REDIRECT_URI &&
+    process.env.SUPABASE_URL &&
+    process.env.SUPABASE_SERVICE_ROLE_KEY &&
+    process.env.GOOGLE_TOKEN_ENCRYPTION_KEY &&
+    /^[0-9a-f]{64}$/i.test(process.env.GOOGLE_TOKEN_ENCRYPTION_KEY)
+  );
+}
+
 export function encryptToken(token: string) {
   const keyHex = process.env.GOOGLE_TOKEN_ENCRYPTION_KEY;
   if (!keyHex || !/^[0-9a-f]{64}$/i.test(keyHex)) throw new Error('GOOGLE_TOKEN_ENCRYPTION_KEY must be 32 bytes in hex.');
