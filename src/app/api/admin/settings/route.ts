@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { hasAdminSession } from '@/lib/admin-auth';
+import { hasAdminSession, hasSameOrigin } from '@/lib/admin-auth';
 import { getSupabase } from '@/lib/integrations';
 
 const defaults = { timezone: 'America/Fortaleza', session_duration_minutes: 60, session_buffer_minutes: 30, availability: { '1': ['09:00-12:00','13:00-17:00'], '2': ['09:00-12:00','13:00-17:00'], '3': ['09:00-12:00','13:00-17:00'], '4': ['09:00-12:00','13:00-17:00'], '5': ['09:00-12:00','13:00-17:00'] }, availability_overrides: {} as Record<string,string[]>, blocked_dates: [] as string[] };
@@ -39,6 +39,7 @@ export async function GET(request: NextRequest) {
 
 export async function PATCH(request: NextRequest) {
   if (!hasAdminSession(request)) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+  if (!hasSameOrigin(request)) return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
   const body = await request.json().catch(() => null);
   const parsed = schema.safeParse(body);
   if (!parsed.success) return NextResponse.json({ error: 'Invalid availability settings.' }, { status: 400 });

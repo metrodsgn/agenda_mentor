@@ -13,4 +13,8 @@ export function hasAdminSession(request: NextRequest) {
   const expected = mac(expiry);
   return signature.length === expected.length && timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
 }
+export function hasSameOrigin(request: NextRequest) {
+  const origin = request.headers.get('origin');
+  return origin !== null && origin === request.nextUrl.origin;
+}
 export { COOKIE };

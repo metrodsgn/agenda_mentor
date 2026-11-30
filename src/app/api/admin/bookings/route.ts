@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { hasAdminSession } from '@/lib/admin-auth';
+import { hasAdminSession, hasSameOrigin } from '@/lib/admin-auth';
 import { getCalendarClient, getSupabase } from '@/lib/integrations';
 import { isAllowedSlot } from '@/lib/schedule';
 
@@ -13,6 +13,7 @@ export async function GET(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   if (!hasAdminSession(request)) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+  if (!hasSameOrigin(request)) return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
   if (process.env.BOOKING_MODE !== 'production') return NextResponse.json({ error: 'Demonstração: não há eventos reais para cancelar.' }, { status: 409 });
   const { id } = await request.json().catch(() => ({}));
   if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id)) return NextResponse.json({ error: 'Invalid id.' }, { status: 400 });
@@ -30,6 +31,7 @@ export async function DELETE(request: NextRequest) {
 
 export async function PATCH(request: NextRequest) {
   if (!hasAdminSession(request)) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
+  if (!hasSameOrigin(request)) return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
   if (process.env.BOOKING_MODE !== 'production') return NextResponse.json({ error: 'Demonstração: não há evento real para reagendar.' }, { status: 409 });
   const { id, date, time } = await request.json().catch(() => ({}));
   if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id) || typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || typeof time !== 'string' || !/^\d{2}:\d{2}$/.test(time)) return NextResponse.json({ error: 'Invalid reschedule request.' }, { status: 400 });
