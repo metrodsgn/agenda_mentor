@@ -19,8 +19,10 @@ export function hasAdminSession(request: NextRequest) {
   const secret = process.env.ADMIN_SESSION_SECRET;
   const token = request.cookies.get(COOKIE)?.value || '';
   if (!secret || !token) return false;
-  const [expiry, signature] = token.split('.');
-  if (!expiry || !signature || Number(expiry) < Date.now()) return false;
+  const [expiry, signature, extra] = token.split('.');
+  const expiresAt = Number(expiry);
+  const now = Date.now();
+  if (!expiry || !signature || extra || !Number.isSafeInteger(expiresAt) || expiresAt <= now || expiresAt > now + 8 * 60 * 60 * 1000) return false;
   const expected = mac(expiry);
   return signature.length === expected.length && timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
 }

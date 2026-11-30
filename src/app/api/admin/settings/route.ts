@@ -2,14 +2,16 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { hasAdminSession, hasSameOrigin } from '@/lib/admin-auth';
 import { getSupabase } from '@/lib/integrations';
+import { readJsonBody } from '@/lib/request-body';
+import { isValidIsoDate } from '@/lib/schedule';
 
 const defaults = { timezone: 'America/Fortaleza', session_duration_minutes: 60, session_buffer_minutes: 30, availability: { '1': ['09:00-12:00','13:00-17:00'], '2': ['09:00-12:00','13:00-17:00'], '3': ['09:00-12:00','13:00-17:00'], '4': ['09:00-12:00','13:00-17:00'], '5': ['09:00-12:00','13:00-17:00'] }, availability_overrides: {} as Record<string,string[]>, blocked_dates: [] as string[] };
 const windowsSchema = z.array(z.string().regex(/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/)).max(4);
 const schema = z.object({
   session_buffer_minutes: z.number().int().min(0).max(180),
   availability: z.record(z.string().regex(/^[0-6]$/), windowsSchema),
-  availability_overrides: z.record(z.string().regex(/^\d{4}-\d{2}-\d{2}$/), windowsSchema).optional().default({}),
-  blocked_dates: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)).max(180),
+  availability_overrides: z.record(z.string().refine(isValidIsoDate), windowsSchema).optional().default({}),
+  blocked_dates: z.array(z.string().refine(isValidIsoDate)).max(180),
 }).superRefine(({ availability, availability_overrides }, context) => {
   for (const [day, windows] of [...Object.entries(availability), ...Object.entries(availability_overrides)]) {
     const ranges = windows.map(window => {
@@ -40,8 +42,9 @@ export async function GET(request: NextRequest) {
 export async function PATCH(request: NextRequest) {
   if (!hasAdminSession(request)) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
   if (!hasSameOrigin(request)) return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
-  const body = await request.json().catch(() => null);
-  const parsed = schema.safeParse(body);
+  const bodyResult = await readJsonBody(request, 16 * 1024);
+  if (!bodyResult.ok) return NextResponse.json({ error: 'Invalid settings payload.' }, { status: bodyResult.reason === 'too-large' ? 413 : 400 });
+  const parsed = schema.safeParse(bodyResult.value);
   if (!parsed.success) return NextResponse.json({ error: 'Invalid availability settings.' }, { status: 400 });
   if (process.env.BOOKING_MODE !== 'production') return NextResponse.json({ ...defaults, ...parsed.data, mode: 'demo', saved: false });
   const { data: row } = await getSupabase().from('mentor_settings').select('id').limit(1).single();

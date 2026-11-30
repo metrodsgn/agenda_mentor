@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHmac } from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { COOKIE, getPublicAppUrl, hasAdminSession, hasSameOrigin, issueAdminSession } from './admin-auth';
 import { POST as login } from '@/app/api/admin/login/route';
@@ -18,6 +19,17 @@ describe('admin session and CSRF protections', () => {
     expect(hasAdminSession(validRequest)).toBe(true);
     expect(hasAdminSession(invalidRequest)).toBe(false);
     expect(hasAdminSession(missingRequest)).toBe(false);
+  });
+
+  it('rejects expired, overlong and malformed signed sessions', () => {
+    const secret = process.env.ADMIN_SESSION_SECRET!;
+    const sign = (payload: string) => createHmac('sha256', secret).update(payload).digest('base64url');
+    const expired = `${Date.now() - 1}.${sign(String(Date.now() - 1))}`;
+    const tooLong = `${Date.now() + 9 * 60 * 60 * 1000}.${sign(String(Date.now() + 9 * 60 * 60 * 1000))}`;
+    const malformed = `${Date.now() + 60_000}.${sign(String(Date.now() + 60_000))}.extra`;
+    for (const token of [expired, tooLong, malformed]) {
+      expect(hasAdminSession(new NextRequest('https://agenda.test/admin', { headers: { cookie: `${COOKIE}=${token}` } }))).toBe(false);
+    }
   });
 
   it('accepts only same-origin mutation requests', () => {
@@ -67,5 +79,20 @@ describe('admin session and CSRF protections', () => {
     expect(cookie?.secure).toBe(true);
     expect(cookie?.maxAge).toBe(8 * 60 * 60);
     expect(hasAdminSession(new NextRequest('https://agenda.test/admin', { headers: { cookie: `${COOKIE}=${cookie?.value}` } }))).toBe(true);
+  });
+
+  it('limits administrative login attempts to five per fifteen minutes per client IP', async () => {
+    process.env.ADMIN_PASSWORD = 'test-admin-password';
+    process.env.ADMIN_SESSION_SECRET = 'session-secret-for-tests-32-chars';
+    const makeRequest = () => new NextRequest('https://agenda.test/api/admin/login', {
+      method: 'POST',
+      headers: { origin: 'https://agenda.test', 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.9, 198.51.100.19' },
+      body: JSON.stringify({ password: 'wrong-password' }),
+    });
+    const responses = [];
+    for (let attempt = 0; attempt < 6; attempt += 1) responses.push(await login(makeRequest()));
+    expect(responses.slice(0, 5).every(response => response.status === 401)).toBe(true);
+    expect(responses[5].status).toBe(429);
+    expect(Number(responses[5].headers.get('retry-after'))).toBeGreaterThan(0);
   });
 });

@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { hasAdminSession, hasSameOrigin } from '@/lib/admin-auth';
 import { getCalendarClient, getSupabase } from '@/lib/integrations';
-import { isAllowedSlot } from '@/lib/schedule';
+import { isAllowedSlot, isValidClockTime, isValidIsoDate } from '@/lib/schedule';
+import { readJsonBody } from '@/lib/request-body';
 
 export async function GET(request: NextRequest) {
   if (!hasAdminSession(request)) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
@@ -15,13 +16,16 @@ export async function DELETE(request: NextRequest) {
   if (!hasAdminSession(request)) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
   if (!hasSameOrigin(request)) return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
   if (process.env.BOOKING_MODE !== 'production') return NextResponse.json({ error: 'Demonstração: não há eventos reais para cancelar.' }, { status: 409 });
-  const { id } = await request.json().catch(() => ({}));
+  const bodyResult = await readJsonBody(request, 2048);
+  if (!bodyResult.ok) return NextResponse.json({ error: 'Invalid request.' }, { status: bodyResult.reason === 'too-large' ? 413 : 400 });
+  const { id } = bodyResult.value && typeof bodyResult.value === 'object' ? bodyResult.value as Record<string, unknown> : {};
   if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id)) return NextResponse.json({ error: 'Invalid id.' }, { status: 400 });
   const db = getSupabase();
   const { data, error } = await db.from('bookings').select('google_event_id').eq('id', id).single();
   if (error || !data) return NextResponse.json({ error: 'Booking not found.' }, { status: 404 });
-  const { error: updateError } = await db.from('bookings').update({ status: 'cancelled' }).eq('id', id);
+  const { data: cancelled, error: updateError } = await db.from('bookings').update({ status: 'cancelled' }).eq('id', id).eq('status', 'confirmed').select('id').maybeSingle();
   if (updateError) return NextResponse.json({ error: 'Could not cancel booking.' }, { status: 500 });
+  if (!cancelled) return NextResponse.json({ error: 'Booking is already being changed.' }, { status: 409 });
   if (data.google_event_id) {
     try { const calendar = await getCalendarClient(); await calendar.events.delete({ calendarId: process.env.GOOGLE_CALENDAR_ID || 'primary', eventId: data.google_event_id }); }
     catch { await db.from('bookings').update({status:'confirmed'}).eq('id',id); return NextResponse.json({error:'Calendar cancellation failed; booking restored.'},{status:502}); }
@@ -33,13 +37,16 @@ export async function PATCH(request: NextRequest) {
   if (!hasAdminSession(request)) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
   if (!hasSameOrigin(request)) return NextResponse.json({ error: 'Forbidden.' }, { status: 403 });
   if (process.env.BOOKING_MODE !== 'production') return NextResponse.json({ error: 'Demonstração: não há evento real para reagendar.' }, { status: 409 });
-  const { id, date, time } = await request.json().catch(() => ({}));
-  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id) || typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || typeof time !== 'string' || !/^\d{2}:\d{2}$/.test(time)) return NextResponse.json({ error: 'Invalid reschedule request.' }, { status: 400 });
+  const bodyResult = await readJsonBody(request, 2048);
+  if (!bodyResult.ok) return NextResponse.json({ error: 'Invalid reschedule request.' }, { status: bodyResult.reason === 'too-large' ? 413 : 400 });
+  const { id, date, time } = bodyResult.value && typeof bodyResult.value === 'object' ? bodyResult.value as Record<string, unknown> : {};
+  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id) || typeof date !== 'string' || !isValidIsoDate(date) || typeof time !== 'string' || !isValidClockTime(time)) return NextResponse.json({ error: 'Invalid reschedule request.' }, { status: 400 });
   const start = new Date(`${date}T${time}:00-03:00`); const end = new Date(start.getTime() + 60 * 60000);
   if (!Number.isFinite(start.getTime()) || start.getTime() <= Date.now()) return NextResponse.json({ error: 'Choose a future time.' }, { status: 400 });
   const db = getSupabase();
-  const { data: settings } = await db.from('mentor_settings').select('availability,availability_overrides,blocked_dates,session_buffer_minutes').limit(1).single();
-  if (!settings || settings.blocked_dates?.includes(date) || !isAllowedSlot(date,time,settings.availability,settings.session_buffer_minutes,settings.availability_overrides||{})) return NextResponse.json({ error: 'This time is outside configured availability.' }, { status: 409 });
+  const { data: settings, error: settingsError } = await db.from('mentor_settings').select('availability,availability_overrides,blocked_dates,session_buffer_minutes').limit(1).single();
+  if (settingsError || !settings) return NextResponse.json({ error: 'Availability temporarily unavailable.' }, { status: 503 });
+  if (settings.blocked_dates?.includes(date) || !isAllowedSlot(date,time,settings.availability,settings.session_buffer_minutes,settings.availability_overrides||{})) return NextResponse.json({ error: 'This time is outside configured availability.' }, { status: 409 });
   const { data: booking, error } = await db.from('bookings').select('google_event_id,start_at,end_at').eq('id', id).eq('status','confirmed').single();
   if (error || !booking) return NextResponse.json({ error: 'Booking not found.' }, { status: 404 });
   const calendar = await getCalendarClient();
@@ -61,8 +68,8 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: 'Could not verify Google Calendar availability.' }, { status: 502 });
     }
   }
-  const { error: updateError } = await db.from('bookings').update({ start_at: start.toISOString(), end_at: end.toISOString() }).eq('id', id);
-  if (updateError) return NextResponse.json({ error: 'This time conflicts with another reservation.' }, { status: 409 });
+  const { error: updateError } = await db.from('bookings').update({ start_at: start.toISOString(), end_at: end.toISOString() }).eq('id', id).eq('status', 'confirmed').eq('start_at', booking.start_at);
+  if (updateError) return NextResponse.json({ error: 'This time conflicts with another reservation.' }, { status: updateError.code === '23P01' ? 409 : 503 });
   try {
     if (booking.google_event_id) await calendar.events.patch({ calendarId: process.env.GOOGLE_CALENDAR_ID || 'primary', eventId: booking.google_event_id, requestBody: { start: { dateTime: start.toISOString(), timeZone: 'America/Fortaleza' }, end: { dateTime: end.toISOString(), timeZone: 'America/Fortaleza' } } });
   } catch {
