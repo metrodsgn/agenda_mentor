@@ -4,6 +4,7 @@ import { hasAdminSession, hasSameOrigin } from '@/lib/admin-auth';
 import { getSupabase } from '@/lib/integrations';
 import { readJsonBody } from '@/lib/request-body';
 import { isValidIsoDate } from '@/lib/schedule';
+import { invalidateMonthlyAvailabilityCache } from '@/lib/monthly-availability-cache';
 
 const defaults = { timezone: 'America/Fortaleza', session_duration_minutes: 60, session_buffer_minutes: 30, availability: { '1': ['09:00-12:00','13:00-17:00'], '2': ['09:00-12:00','13:00-17:00'], '3': ['09:00-12:00','13:00-17:00'], '4': ['09:00-12:00','13:00-17:00'], '5': ['09:00-12:00','13:00-17:00'] }, availability_overrides: {} as Record<string,string[]>, blocked_dates: [] as string[] };
 const windowsSchema = z.array(z.string().regex(/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/)).max(4);
@@ -51,5 +52,6 @@ export async function PATCH(request: NextRequest) {
   if (!row) return NextResponse.json({ error: 'Settings row is missing.' }, { status: 500 });
   const { error } = await getSupabase().from('mentor_settings').update(parsed.data).eq('id', row.id);
   if (error) return NextResponse.json({ error: 'Could not save settings.' }, { status: 500 });
+  invalidateMonthlyAvailabilityCache();
   return NextResponse.json({ ...parsed.data, mode: 'production', saved: true });
 }

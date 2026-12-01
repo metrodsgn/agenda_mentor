@@ -3,6 +3,7 @@ import type { calendar_v3 } from 'googleapis';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { sendBookingEmail } from '@/lib/booking-email';
+import { invalidateMonthlyAvailabilityCache } from '@/lib/monthly-availability-cache';
 import { getCalendarClient, getSupabase } from '@/lib/integrations';
 import { AXES, TZ } from '@/lib/constants';
 import { isAllowedSlot, isValidClockTime, isValidIsoDate } from '@/lib/schedule';
@@ -102,6 +103,7 @@ export async function POST(request: NextRequest) {
     return jsonError('Não foi possível iniciar a reserva.', 503);
   }
   const bookingId = booking.id;
+  invalidateMonthlyAvailabilityCache();
 
   const eventId = bookingEventId(input.idempotencyKey);
   const axis1 = AXES.find(a => a.id === input.priority1)!.title;
@@ -132,6 +134,7 @@ export async function POST(request: NextRequest) {
     if (state?.status === 'cancelled' || confirmError?.code === '23P01') {
       // Retain the row and cleanup marker until any late provider writes can be reconciled.
       await db.from('bookings').update({ status: 'cancelled', pending_cleanup_required: true }).eq('id', bookingId).eq('status', 'pending');
+      invalidateMonthlyAvailabilityCache();
       try { await calendar.events.delete({ calendarId: calendarId(), eventId }, { timeout: 20_000, retry: false }); }
       catch { /* The persistent tombstone retries cleanup on subsequent requests. */ }
       return jsonError('A solicitação expirou ou o horário já foi reservado. Inicie uma nova reserva.', 409);
@@ -139,6 +142,7 @@ export async function POST(request: NextRequest) {
     console.error('Booking confirmation failed', confirmError?.code || 'unknown');
     return jsonError('A reserva está sendo finalizada. Tente novamente com a mesma solicitação.', 503);
   }
+  invalidateMonthlyAvailabilityCache();
 
   const delivery = await sendBookingEmail({
     kind: 'confirmed', bookingId, operationId: input.idempotencyKey,

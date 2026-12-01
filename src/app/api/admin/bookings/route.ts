@@ -6,6 +6,7 @@ import { isAllowedSlot, isValidClockTime, isValidIsoDate } from '@/lib/schedule'
 import { readJsonBody } from '@/lib/request-body';
 import { sendBookingEmail } from '@/lib/booking-email';
 import { isMissingCalendarEvent } from '@/lib/booking-recovery';
+import { invalidateMonthlyAvailabilityCache } from '@/lib/monthly-availability-cache';
 
 const notificationFields = 'google_event_id,start_at,end_at,status,full_name,startup_name,email,format,meet_url';
 const notificationWarning = 'A alteração foi concluída, mas não foi possível enviar todos os e-mails. Confira o serviço de e-mail antes de comunicar o participante por outro canal.';
@@ -33,6 +34,7 @@ export async function DELETE(request: NextRequest) {
   const { data: cancelled, error: updateError } = await db.from('bookings').update({ status: 'cancelled' }).eq('id', id).eq('status', 'confirmed').eq('start_at', data.start_at).eq('end_at', data.end_at).select('id').maybeSingle();
   if (updateError) return NextResponse.json({ error: 'Could not cancel booking.' }, { status: 500 });
   if (!cancelled) return NextResponse.json({ error: 'Booking is already being changed.' }, { status: 409 });
+  invalidateMonthlyAvailabilityCache();
   if (data.google_event_id) {
     try {
       const calendar = await getCalendarClient();
@@ -41,6 +43,7 @@ export async function DELETE(request: NextRequest) {
       } catch (error) { if (!isMissingCalendarEvent(error)) throw error; }
     } catch {
       await db.from('bookings').update({status:'confirmed'}).eq('id',id).eq('status', 'cancelled').eq('start_at', data.start_at).eq('end_at', data.end_at);
+      invalidateMonthlyAvailabilityCache();
       return NextResponse.json({error:'Calendar cancellation failed. Verify the booking before trying again.'},{status:502});
     }
   }
@@ -91,6 +94,7 @@ export async function PATCH(request: NextRequest) {
   const { data: changed, error: updateError } = await db.from('bookings').update({ start_at: start.toISOString(), end_at: end.toISOString() }).eq('id', id).eq('status', 'confirmed').eq('start_at', booking.start_at).eq('end_at', booking.end_at).select('id').maybeSingle();
   if (updateError) return NextResponse.json({ error: 'This time conflicts with another reservation.' }, { status: updateError.code === '23P01' ? 409 : 503 });
   if (!changed) return NextResponse.json({ error: 'Booking is already being changed.' }, { status: 409 });
+  invalidateMonthlyAvailabilityCache();
   let meetUrl = booking.meet_url || null;
   let linkSaved = true;
   try {
@@ -100,6 +104,7 @@ export async function PATCH(request: NextRequest) {
     }
   } catch {
     await db.from('bookings').update({ start_at: booking.start_at, end_at: booking.end_at }).eq('id', id).eq('status', 'confirmed').eq('start_at', start.toISOString()).eq('end_at', end.toISOString());
+    invalidateMonthlyAvailabilityCache();
     return NextResponse.json({ error: 'Calendar update failed. Contact support to reconcile this booking.' }, { status: 502 });
   }
   if (meetUrl !== booking.meet_url) {

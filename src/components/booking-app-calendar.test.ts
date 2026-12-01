@@ -57,14 +57,14 @@ describe('public booking calendar integration', () => {
     await tick();
     expect(view.container.querySelectorAll('.public-day-indicator')).toHaveLength(1);
     occupied = true;
-    await tick(60_000);
+    await tick(5 * 60_000);
     expect((view.getByRole('button', { name: /^15 de fevereiro/ }) as HTMLButtonElement).disabled).toBe(true);
     expect(view.container.querySelectorAll('.public-day-indicator')).toHaveLength(0);
     occupied = false;
-    await tick(60_000);
+    await tick(5 * 60_000);
     expect(view.container.querySelectorAll('.public-day-indicator')).toHaveLength(1);
     failed = true;
-    await tick(60_000);
+    await tick(5 * 60_000);
     expect(view.container.querySelectorAll('.public-day-indicator')).toHaveLength(0);
     expect(view.getByText(/Não foi possível consultar a disponibilidade/)).toBeTruthy();
   });

@@ -2,7 +2,7 @@
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { datesInMonth } from './calendar-month';
-import { useMonthlyAvailability } from './use-monthly-availability';
+import { resetMonthlyAvailabilityClientForTests, useMonthlyAvailability } from './use-monthly-availability';
 
 function reply(month: string, available = true) {
   return { ok: true, status: 200, headers: new Headers(), json: async () => ({
@@ -21,7 +21,7 @@ describe('monthly availability refresh and request lifecycle', () => {
     fetchMock.mockReset().mockResolvedValue(reply('2027-02'));
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   });
-  afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+  afterEach(() => { cleanup(); resetMonthlyAvailabilityClientForTests(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
   it('loads one month without making requests for individual days', async () => {
     const { result } = renderHook(() => useMonthlyAvailability('2027-02', true));
@@ -33,12 +33,12 @@ describe('monthly availability refresh and request lifecycle', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/availability?month=2027-02', expect.objectContaining({ cache: 'no-store' }));
   });
 
-  it('refreshes the visible month once a minute and throttles repeated focus events', async () => {
+  it('refreshes the visible month every five minutes and throttles repeated focus events', async () => {
     fetchMock.mockResolvedValueOnce(reply('2027-02')).mockResolvedValue(reply('2027-02', false));
     const { result } = renderHook(() => useMonthlyAvailability('2027-02', true));
     await tick();
     expect(result.current.days['2027-02-15']).toEqual(['09:00']);
-    await tick(60_000);
+    await tick(5 * 60_000);
     expect(result.current.days['2027-02-15']).toEqual([]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     act(() => { window.dispatchEvent(new Event('focus')); window.dispatchEvent(new Event('focus')); });
@@ -78,19 +78,30 @@ describe('monthly availability refresh and request lifecycle', () => {
     expect(result.current.days).toEqual({});
   });
 
-  it('honors Retry-After across retries and month navigation', async () => {
+  it('shows a specific 429 message, honors Retry-After and retries automatically at expiry across month navigation', async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 429, headers: new Headers({ 'Retry-After': '120' }) }).mockResolvedValue(reply('2027-03'));
     const { result, rerender } = renderHook(({ month }) => useMonthlyAvailability(month, true), { initialProps: { month: '2027-02' } });
     await tick();
+    expect(result.current.error).toContain('HTTP 429');
     act(() => result.current.refresh());
     await tick();
     rerender({ month: '2027-03' });
     await tick();
     expect(fetchMock).toHaveBeenCalledOnce();
-    await tick(60_000);
+    await tick(119_999);
     expect(fetchMock).toHaveBeenCalledOnce();
-    await tick(60_000);
+    await tick(21);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('deduplicates simultaneous requests for the same month across mounted calendars', async () => {
+    fetchMock.mockImplementation(() => new Promise(resolve => window.setTimeout(() => resolve(reply('2027-02')), 25)));
+    const first = renderHook(() => useMonthlyAvailability('2027-02', true));
+    const second = renderHook(() => useMonthlyAvailability('2027-02', true));
+    await tick(30);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(first.result.current.days['2027-02-01']).toEqual(['09:00']);
+    expect(second.result.current.days['2027-02-01']).toEqual(['09:00']);
   });
 
   it('does not access live availability when disabled for demo or the admin view', async () => {

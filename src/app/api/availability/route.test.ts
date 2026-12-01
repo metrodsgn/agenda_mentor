@@ -12,14 +12,14 @@ describe('public availability route', () => {
     mocks.getSupabase.mockReset();
   });
 
-  it('limits availability requests to thirty per ten minutes per IP', async () => {
+  it('limits availability requests to 120 per ten minutes per IP', async () => {
     vi.stubEnv('BOOKING_MODE', 'demo');
     const makeRequest = () => new NextRequest('https://agenda.test/api/availability?date=2027-02-01', { headers: { 'x-forwarded-for': '203.0.113.8, 198.51.100.94' } });
     const responses = [];
-    for (let attempt = 0; attempt < 31; attempt += 1) responses.push(await GET(makeRequest()));
-    expect(responses.slice(0, 30).every(response => response.status === 200)).toBe(true);
-    expect(responses[30].status).toBe(429);
-    expect(Number(responses[30].headers.get('retry-after'))).toBeGreaterThan(0);
+    for (let attempt = 0; attempt < 121; attempt += 1) responses.push(await GET(makeRequest()));
+    expect(responses.slice(0, 120).every(response => response.status === 200)).toBe(true);
+    expect(responses[120].status).toBe(429);
+    expect(Number(responses[120].headers.get('retry-after'))).toBeGreaterThan(0);
   });
 
   it('returns unavailable when FreeBusy fails instead of returning open slots', async () => {

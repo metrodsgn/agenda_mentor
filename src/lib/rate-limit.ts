@@ -7,6 +7,7 @@ type Bucket = { startedAt: number; count: number; windowMs: number };
 export type RateLimitResult = { allowed: true } | { allowed: false; retryAfterSeconds: number };
 
 export const RATE_LIMIT_MAX_BUCKETS = 10_000;
+export const AVAILABILITY_RATE_LIMIT = 120;
 const OVERFLOW_BUCKETS = 3;
 const MAX_CLIENT_BUCKETS = RATE_LIMIT_MAX_BUCKETS - OVERFLOW_BUCKETS;
 const buckets = new Map<string, Bucket>();
@@ -23,12 +24,15 @@ function normalizedIp(value: string) {
 }
 
 export function getClientIp(request: NextRequest) {
-  // Next supplies the socket peer if the proxy did not set this header. Behind Nginx,
-  // use only its rightmost appended address; never use the client-controlled left side.
+  // Select the client address immediately before the configured trusted proxy suffix.
+  // CloudPanel directly in front of Next.js uses one hop; Cloudflare + CloudPanel uses two.
   const forwardedFor = request.headers.get('x-forwarded-for');
   if (!forwardedFor || forwardedFor.length > 512) return 'unknown';
-  const nearestAddress = forwardedFor.split(',').at(-1)?.trim();
-  return nearestAddress ? normalizedIp(nearestAddress) ?? 'unknown' : 'unknown';
+  const chain = forwardedFor.split(',').map(value => value.trim());
+  const configuredHops = Number(process.env.RATE_LIMIT_TRUSTED_PROXY_HOPS || '1');
+  const trustedHops = Number.isInteger(configuredHops) && configuredHops >= 1 && configuredHops <= 5 ? configuredHops : 1;
+  const clientAddress = chain[chain.length - trustedHops];
+  return clientAddress ? normalizedIp(clientAddress) ?? 'unknown' : 'unknown';
 }
 
 function pruneExpired(now: number) {

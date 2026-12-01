@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
+import { resetMonthlyAvailabilityCacheForTests } from '@/lib/monthly-availability-cache';
 
 const mocks = vi.hoisted(() => ({ getSupabase: vi.fn(), getCalendarClient: vi.fn() }));
 vi.mock('@/lib/integrations', () => mocks);
@@ -16,6 +17,7 @@ describe('monthly availability API', () => {
   let own: { data: { start_at: string; end_at: string }[]; count: number; error: null | { code: string } };
   let db: { from: ReturnType<typeof vi.fn>; rpc: ReturnType<typeof vi.fn> };
   beforeEach(() => {
+    resetMonthlyAvailabilityCacheForTests();
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2027-02-01T10:00:00Z'));
     vi.stubEnv('BOOKING_MODE', 'production');
@@ -52,6 +54,15 @@ describe('monthly availability API', () => {
     expect(query).toHaveBeenCalledWith(expect.objectContaining({ requestBody: expect.objectContaining({ timeMin: '2027-02-01T03:00:00.000Z', timeMax: '2027-03-01T03:00:00.000Z' }) }), expect.any(Object));
     expect(db.from.mock.calls.map(([table]) => table)).toEqual(['mentor_settings', 'bookings']);
     expect(JSON.stringify(data)).not.toContain('start_at');
+  });
+
+  it('serves repeated monthly requests from the short cache without repeating integrations', async () => {
+    const first = await GET(request('month=2027-02', '198.51.100.220'));
+    const second = await GET(request('month=2027-02', '198.51.100.221'));
+    expect(first.status).toBe(200);
+    expect(await second.json()).toEqual(await first.json());
+    expect(query).toHaveBeenCalledOnce();
+    expect(mocks.getSupabase).toHaveBeenCalledOnce();
   });
 
   it('preserves the daily API response contract for administrative rescheduling', async () => {
@@ -100,9 +111,9 @@ describe('monthly availability API', () => {
     expect(mocks.getCalendarClient).not.toHaveBeenCalled();
   });
 
-  it('counts monthly queries under the existing rate limit without multiplying requests per day', async () => {
+  it('limits excessive monthly queries while allowing normal navigation and cached reads', async () => {
     vi.stubEnv('BOOKING_MODE', 'demo');
-    for (let attempt = 0; attempt < 30; attempt += 1) expect((await GET(request('month=2027-02', '198.51.100.240'))).status).toBe(200);
+    for (let attempt = 0; attempt < 120; attempt += 1) expect((await GET(request('month=2027-02', '198.51.100.240'))).status).toBe(200);
     const response = await GET(request('month=2027-02', '198.51.100.240'));
     expect(response.status).toBe(429);
     expect(Number(response.headers.get('Retry-After'))).toBeGreaterThan(0);
