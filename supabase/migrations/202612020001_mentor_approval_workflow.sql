@@ -18,7 +18,9 @@ alter table public.bookings
   add constraint bookings_provisioning_status_check check (provisioning_status in ('not_started','processing','complete','failed')),
   add constraint bookings_decision_note_length_check check (decision_note is null or char_length(decision_note) <= 1000);
 
--- Legacy technical pending rows stay eligible for the existing 15-minute cleanup.
+-- Existing rows and requests from the previous application version stay
+-- eligible for the 15-minute cleanup. The previous version relies on the
+-- new column defaults, so its in-flight rows may have provisioning_status=complete.
 update public.bookings set approval_status = 'approved', provisioning_status = 'processing' where status = 'pending';
 
 create index if not exists bookings_waiting_approval_idx
@@ -34,7 +36,7 @@ begin
   with abandoned as (
     select b.id from public.bookings b
     where b.status = 'pending' and b.approval_status = 'approved'
-      and b.provisioning_status = 'processing' and b.created_at <= clock_timestamp() - interval '15 minutes'
+      and b.provisioning_status in ('processing','complete') and b.created_at <= clock_timestamp() - interval '15 minutes'
     order by b.created_at, b.id limit 10 for update skip locked
   )
   update public.bookings b set status = 'cancelled', pending_cleanup_required = true
