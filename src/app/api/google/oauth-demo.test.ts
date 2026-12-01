@@ -12,7 +12,11 @@ const mocks = vi.hoisted(() => {
   const maybeSingle = vi.fn(async () => ({ data: { connected_email: 'mentor@example.com', encrypted_refresh_token: 'encrypted:refresh-token' }, error: null }));
   const getGoogleOAuth = vi.fn(() => oauth);
   const getCalendarClient = vi.fn(async () => ({ calendars: { get: vi.fn(async () => ({ data: {} })) } }));
-  const rpc = vi.fn(async () => ({ data: 'ok', error: null }));
+  const rpc = vi.fn(async (name: string): Promise<{ data: { status: string; token?: string } | boolean; error: null }> => {
+    if (name === 'begin_google_calendar_account_change_v2') return { data: { status: 'ok', token: 'operation-token-1' }, error: null };
+    if (name === 'complete_google_calendar_account_change' || name === 'disconnect_google_calendar_account') return { data: true, error: null };
+    return { data: true, error: null };
+  });
   const calendarGet = vi.fn(async () => ({ data: {} }));
   const from = vi.fn(() => ({
     select: vi.fn(() => ({ eq: vi.fn(() => ({ maybeSingle })) })),
@@ -61,7 +65,11 @@ const request = (path: string, authenticated = true) => new NextRequest(`https:/
 describe('Google Calendar OAuth in demo mode', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.rpc.mockResolvedValue({ data: 'ok', error: null });
+    mocks.rpc.mockImplementation(async (name: string) => {
+      if (name === 'begin_google_calendar_account_change_v2') return { data: { status: 'ok', token: 'operation-token-1' }, error: null };
+      if (name === 'complete_google_calendar_account_change' || name === 'disconnect_google_calendar_account') return { data: true, error: null };
+      return { data: true, error: null };
+    });
     mocks.getCalendarClient.mockResolvedValue({ calendars: { get: vi.fn(async () => ({ data: {} })) } });
     mocks.calendarGet.mockResolvedValue({ data: {} });
     process.env.BOOKING_MODE = 'demo';
@@ -87,7 +95,7 @@ describe('Google Calendar OAuth in demo mode', () => {
       headers: { cookie: `mentoria_admin=valid; google_oauth_state=${state}` },
     }));
     expect(callback.headers.get('location')).toBe('https://agenda.metrodesign.com.br/admin?connected=1');
-    expect(mocks.upsert).toHaveBeenCalledWith(expect.objectContaining({ encrypted_refresh_token: 'encrypted:refresh-token' }));
+    expect(mocks.rpc).toHaveBeenCalledWith('complete_google_calendar_account_change', expect.objectContaining({ p_encrypted_refresh_token: 'encrypted:refresh-token', p_operation_token: 'operation-token-1' }));
 
     const bookingResponse = await createBooking(new NextRequest('https://agenda.test/api/bookings', { method: 'POST', body: '{}' }));
     expect(bookingResponse.status).toBe(503);
@@ -109,7 +117,7 @@ describe('Google Calendar OAuth in demo mode', () => {
   });
 
   it('does not overwrite the existing account when the database blocks a switch due to reservations', async () => {
-    mocks.rpc.mockResolvedValue({ data: 'reservations', error: null });
+    mocks.rpc.mockResolvedValue({ data: { status: 'reservations' }, error: null });
     const response = await completeOAuth(new NextRequest('https://agenda.test/api/google/callback?code=code&state=valid', {
       headers: { cookie: 'mentoria_admin=valid; google_oauth_state=valid' },
     }));
@@ -136,6 +144,52 @@ describe('Google Calendar OAuth in demo mode', () => {
     expect(mocks.rpc).not.toHaveBeenCalled();
   });
 
+  it('refuses an expired or superseded OAuth operation and releases only its own token', async () => {
+    mocks.rpc
+      .mockResolvedValueOnce({ data: { status: 'ok', token: 'expired-operation' }, error: null })
+      .mockResolvedValueOnce({ data: false, error: null })
+      .mockResolvedValueOnce({ data: false, error: null });
+    const response = await completeOAuth(new NextRequest('https://agenda.test/api/google/callback?code=code&state=valid', {
+      headers: { cookie: 'mentoria_admin=valid; google_oauth_state=valid' },
+    }));
+    expect(response.status).toBe(502);
+    expect(mocks.rpc).toHaveBeenNthCalledWith(2, 'complete_google_calendar_account_change', expect.objectContaining({ p_operation_token: 'expired-operation' }));
+    expect(mocks.rpc).toHaveBeenNthCalledWith(3, 'end_google_calendar_account_change_v2', { p_operation_token: 'expired-operation' });
+    expect(mocks.oauth.revokeToken).not.toHaveBeenCalled();
+  });
+
+  it('serializes concurrent account changes so only the lock owner can update the token', async () => {
+    let beginCount = 0;
+    mocks.rpc.mockImplementation(async (name: string) => {
+      if (name === 'begin_google_calendar_account_change_v2') {
+        beginCount += 1;
+        return beginCount === 1
+          ? { data: { status: 'ok', token: 'owner-operation' }, error: null }
+          : { data: { status: 'locked' }, error: null };
+      }
+      if (name === 'complete_google_calendar_account_change') return { data: true, error: null };
+      return { data: true, error: null };
+    });
+    const firstRequest = new NextRequest('https://agenda.test/api/google/callback?code=code-one&state=state-one', { headers: { cookie: 'mentoria_admin=valid; google_oauth_state=state-one' } });
+    const secondRequest = new NextRequest('https://agenda.test/api/google/callback?code=code-two&state=state-two', { headers: { cookie: 'mentoria_admin=valid; google_oauth_state=state-two' } });
+    const [first, second] = await Promise.all([completeOAuth(firstRequest), completeOAuth(secondRequest)]);
+    expect(first.headers.get('location')).toBe('https://agenda.metrodesign.com.br/admin?connected=1');
+    expect(second.headers.get('location')).toBe('https://agenda.metrodesign.com.br/admin?calendar=error');
+    expect(mocks.rpc.mock.calls.filter(([name]) => name === 'complete_google_calendar_account_change')).toHaveLength(1);
+    expect(mocks.rpc).toHaveBeenCalledWith('end_google_calendar_account_change_v2', { p_operation_token: 'owner-operation' });
+  });
+
+  it('revokes the previous grant before releasing ownership so a newer connection cannot be affected', async () => {
+    mocks.userinfoGet.mockResolvedValueOnce({ data: { email: 'new-account@example.com' } });
+    const response = await completeOAuth(new NextRequest('https://agenda.test/api/google/callback?code=code&state=valid', {
+      headers: { cookie: 'mentoria_admin=valid; google_oauth_state=valid' },
+    }));
+    expect(response.headers.get('location')).toBe('https://agenda.metrodesign.com.br/admin?connected=1');
+    expect(mocks.oauth.revokeToken).toHaveBeenCalledWith('refresh-token');
+    const releaseOrder = mocks.rpc.mock.invocationCallOrder[mocks.rpc.mock.calls.findIndex(([name]) => name === 'end_google_calendar_account_change_v2')];
+    expect(mocks.oauth.revokeToken.mock.invocationCallOrder[0]).toBeLessThan(releaseOrder);
+  });
+
   it('reports an expired authorization and offers reauthorization without exposing credentials', async () => {
     mocks.getCalendarClient.mockRejectedValueOnce(new Error('invalid_grant'));
     const response = await getStatus(request('/api/google/status'));
@@ -146,17 +200,37 @@ describe('Google Calendar OAuth in demo mode', () => {
 
   it('blocks disconnect when reservations exist, and revokes the token only after safe deletion', async () => {
     const { POST } = await import('./disconnect/route');
-    mocks.rpc.mockResolvedValueOnce({ data: 'reservations', error: null });
+    mocks.rpc.mockResolvedValueOnce({ data: { status: 'reservations' }, error: null });
     const blocked = await POST(new NextRequest('https://agenda.test/api/google/disconnect', { method: 'POST', headers: { cookie: 'mentoria_admin=valid', origin: 'https://agenda.metrodesign.com.br' } }));
     expect(blocked.status).toBe(409);
     expect(mocks.oauth.revokeToken).not.toHaveBeenCalled();
 
-    mocks.rpc.mockResolvedValue({ data: 'ok', error: null });
+    mocks.rpc.mockImplementation(async (name: string) => {
+      if (name === 'begin_google_calendar_account_change_v2') return { data: { status: 'ok', token: 'operation-token-1' }, error: null };
+      if (name === 'disconnect_google_calendar_account') return { data: true, error: null };
+      return { data: true, error: null };
+    });
     const response = await POST(new NextRequest('https://agenda.test/api/google/disconnect', { method: 'POST', headers: { cookie: 'mentoria_admin=valid', origin: 'https://agenda.metrodesign.com.br' } }));
     expect(response.status).toBe(200);
     expect(mocks.oauth.revokeToken).toHaveBeenCalledWith('refresh-token');
-    expect(mocks.from).toHaveBeenCalledTimes(2);
+    expect(mocks.rpc).toHaveBeenCalledWith('disconnect_google_calendar_account', { p_operation_token: 'operation-token-1' });
+    expect(mocks.rpc).toHaveBeenCalledWith('end_google_calendar_account_change_v2', { p_operation_token: 'operation-token-1' });
+    expect(mocks.oauth.revokeToken.mock.invocationCallOrder[0]).toBeLessThan(mocks.rpc.mock.invocationCallOrder[mocks.rpc.mock.calls.findIndex(([name]) => name === 'end_google_calendar_account_change_v2')]);
+    expect(mocks.from).toHaveBeenCalledTimes(1);
     expect(mocks.from).toHaveBeenCalledWith('google_oauth_tokens');
     expect(mocks.from).not.toHaveBeenCalledWith('bookings');
+  });
+
+  it('does not delete or revoke a token when the disconnect lease expired or belongs to a newer operation', async () => {
+    const { POST } = await import('./disconnect/route');
+    mocks.rpc
+      .mockResolvedValueOnce({ data: { status: 'ok', token: 'stale-operation' }, error: null })
+      .mockResolvedValueOnce({ data: false, error: null })
+      .mockResolvedValueOnce({ data: false, error: null });
+    const response = await POST(new NextRequest('https://agenda.test/api/google/disconnect', { method: 'POST', headers: { cookie: 'mentoria_admin=valid', origin: 'https://agenda.metrodesign.com.br' } }));
+    expect(response.status).toBe(409);
+    expect(mocks.rpc).toHaveBeenCalledWith('disconnect_google_calendar_account', { p_operation_token: 'stale-operation' });
+    expect(mocks.rpc).toHaveBeenCalledWith('end_google_calendar_account_change_v2', { p_operation_token: 'stale-operation' });
+    expect(mocks.oauth.revokeToken).not.toHaveBeenCalled();
   });
 });
