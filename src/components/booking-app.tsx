@@ -91,7 +91,11 @@ export default function BookingApp() {
   const [rescheduleSlotsDate, setRescheduleSlotsDate] = useState('');
   const [reschedulePending, setReschedulePending] = useState(false);
   const [rescheduleError, setRescheduleError] = useState('');
-  const [googleConnection, setGoogleConnection] = useState<{ configured: boolean; connected: boolean; error?: string; email?: string | null } | null>(null);
+  const [googleConnection, setGoogleConnection] = useState<{ configured: boolean; connected: boolean; state?: string; error?: string; email?: string | null } | null>(null);
+  const [mentorEmail, setMentorEmail] = useState('');
+  const [mentorEmailPending, setMentorEmailPending] = useState(false);
+  const [mentorEmailMessage, setMentorEmailMessage] = useState('');
+  const [googleActionPending, setGoogleActionPending] = useState(false);
   const demoMode = process.env.NEXT_PUBLIC_BOOKING_MODE !== 'production';
   const monthKey = `${month.getFullYear()}-${String(month.getMonth() + 1).padStart(2, '0')}`;
   const monthlyAvailability = useMonthlyAvailability(monthKey, !demoMode && !isAdmin && step !== 4);
@@ -157,8 +161,10 @@ export default function BookingApp() {
   },[isAdmin,adminAuth,demoMode]);
   useEffect(() => {
     if(!isAdmin||!adminAuth)return;
-    fetch('/api/google/status').then(r=>r.json()).then(d=>setGoogleConnection({configured:Boolean(d.configured),connected:Boolean(d.connected),error:typeof d.error==='string'?d.error:undefined,email:typeof d.email==='string'?d.email:null})).catch(()=>setGoogleConnection({configured:false,connected:false,error:'Não foi possível consultar a conexão com o Google.'}));
+    fetch('/api/google/status',{cache:'no-store'}).then(r=>r.json()).then(d=>setGoogleConnection({configured:Boolean(d.configured),connected:Boolean(d.connected),state:typeof d.state==='string'?d.state:undefined,error:typeof d.error==='string'?d.error:undefined,email:typeof d.email==='string'?d.email:null})).catch(()=>setGoogleConnection({configured:false,connected:false,error:'Não foi possível consultar a conexão com o Google.'}));
   },[isAdmin,adminAuth]);
+  useEffect(()=>{if(!isAdmin||!adminAuth)return;fetch('/api/admin/notification-email').then(r=>r.json()).then(data=>{if(typeof data.email==='string')setMentorEmail(data.email);}).catch(()=>{});},[isAdmin,adminAuth]);
+  useEffect(()=>{if(!isAdmin)return;const result=new URLSearchParams(window.location.search).get('calendar');if(result==='reservations')setNotificationMessage('Trate as reservas pendentes e futuras antes de trocar a conta Google.');if(result==='error')setNotificationMessage('Não foi possível alterar a conta Google com segurança. Tente novamente.');},[isAdmin]);
   const renderTurnstile = () => { if(process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY&&turnstileRef.current&&window.turnstile)window.turnstile.render(turnstileRef.current,{sitekey:process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY,callback:setTurnstileToken,'expired-callback':()=>setTurnstileToken('')}); };
   const demoSlotsForDate = useCallback((candidate: string) => {
     if(!now||!Number.isInteger(effectiveBuffer)||effectiveBuffer<0||effectiveBuffer>180||effectiveBlockedDates.includes(candidate)) return [];
@@ -321,7 +327,22 @@ export default function BookingApp() {
   const changeBuffer=(value:number)=>{setSettingsMessage('');setBuffer(value);if(demoMode)saveDemoSettings({availability:effectiveAvailability,availabilityOverrides:effectiveAvailabilityOverrides,buffer:value,blockedDates:effectiveBlockedDates});};
   const changeBlockedDates=(dates:string[])=>{setSettingsMessage('');setBlockedDates(dates);if(demoMode)saveDemoSettings({availability:effectiveAvailability,availabilityOverrides:effectiveAvailabilityOverrides,buffer:effectiveBuffer,blockedDates:dates});};
   const login = async (event: React.FormEvent<HTMLFormElement>) => { event.preventDefault(); setAdminError('');setAdminLoginPending(true);try{const response = await fetch('/api/admin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:adminPassword})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Não foi possível entrar.');setAdminAuth(true);setAdminPassword('');}catch(e){setAdminError(e instanceof Error?e.message:'Não foi possível entrar.');}finally{setAdminLoginPending(false);} };
-  const connectGoogle = () => { const link=document.createElement('a'); link.href='/api/google/start'; document.body.appendChild(link); link.click(); link.remove(); };
+  const connectGoogle = (action:'connect'|'switch'|'reconnect'='connect') => { const link=document.createElement('a');link.href=`/api/google/start?action=${action}`;document.body.appendChild(link);link.click();link.remove(); };
+  const disconnectGoogle = async () => {
+    if (!window.confirm('Desconectar esta conta do Google Calendar? Reservas futuras ou pendentes impedem a operação. Eventos e reservas existentes não serão excluídos.')) return;
+    setGoogleActionPending(true);
+    try {
+      const response=await fetch('/api/google/disconnect',{method:'POST'});const data=await response.json();
+      if(!response.ok)throw new Error(data.error||'Não foi possível desconectar a agenda.');
+      setGoogleConnection(current=>current?{...current,connected:false,state:'disconnected',email:null,error:typeof data.warning==='string'?data.warning:undefined}:current);
+    } catch(e) { setGoogleConnection(current=>current?{...current,error:e instanceof Error?e.message:'Falha ao desconectar a agenda.'}:current); }
+    finally {setGoogleActionPending(false);}
+  };
+  const saveMentorEmail = async (event:React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();setMentorEmailPending(true);setMentorEmailMessage('');
+    try {const response=await fetch('/api/admin/notification-email',{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({email:mentorEmail})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Não foi possível salvar.');setMentorEmailMessage(data.saved?'E-mail de notificações salvo.':'Demonstração: alteração não gravada no servidor.');}
+    catch(e){setMentorEmailMessage(e instanceof Error?e.message:'Não foi possível salvar o e-mail.');}finally{setMentorEmailPending(false);}
+  };
   const authorizeBookingTest = async () => {
     setTestAuthorizationPending(true);
     setTestAuthorizationError('');
@@ -346,7 +367,10 @@ export default function BookingApp() {
       <div className="admin-heading">
         <div><p className="overline">PAINEL DO MENTOR</p><h1>Agendamentos</h1><p className="intro">Gerencie as sessões da mentoria.</p></div>
         <div className="admin-actions">
-          <div className="google-connection"><FlowButton variant="outline" text={googleConnection?.connected ? 'Google Agenda conectado' : 'Conectar Google Agenda'} disabled={!googleConnection?.configured || googleConnection.connected} title={!googleConnection?.configured ? 'Configure a integração do Google Calendar no servidor.' : undefined} onClick={connectGoogle} /><span role="status">{googleConnection?.error|| (googleConnection?.connected?`Eventos sincronizados${googleConnection.email?` com ${googleConnection.email}`:''}.`:googleConnection?.configured?'Conecte a conta que receberá os eventos.':'Configure a integração do Google Calendar no servidor.')}</span></div>
+          <div className="google-connection" aria-label="Conexão com Google Calendar">
+            <span role="status">{googleConnection?.error || (googleConnection?.connected ? `Conectado · ${googleConnection.email || 'conta Google'}` : googleConnection?.state==='reauthorization_required' ? 'Autorização expirada. Reconecte a conta.' : googleConnection?.state==='verification_failed' ? 'Não foi possível validar a conexão.' : googleConnection?.configured ? 'Google Calendar desconectado.' : 'Integração Google não configurada no servidor.')}</span>
+            {googleConnection?.connected ? <><FlowButton variant="outline" text="Trocar conta Google" disabled={googleActionPending} onClick={()=>connectGoogle('switch')} /><FlowButton variant="outline" text={googleActionPending?'Desconectando…':'Desconectar'} disabled={googleActionPending} onClick={disconnectGoogle} /></> : <FlowButton variant="outline" text={googleConnection?.state==='reauthorization_required'?'Reconectar Google Agenda':'Conectar Google Agenda'} disabled={!googleConnection?.configured||googleActionPending} onClick={()=>connectGoogle(googleConnection?.state==='reauthorization_required'?'reconnect':'connect')} />}
+          </div>
           <FlowButton variant="outline" text="Sair" onClick={async()=>{try{await fetch('/api/admin/logout',{method:'POST'});}finally{setAdminAuth(false);}}} />
           {testMode && !demoMode && <FlowButton variant="outline" text={testAuthorizationPending ? 'Autorizando…' : 'Autorizar teste por 15 min'} disabled={testAuthorizationPending} onClick={authorizeBookingTest} />}
         </div>
@@ -354,6 +378,7 @@ export default function BookingApp() {
       {testAuthorizationError && <p className="form-error" role="alert">{testAuthorizationError}</p>}
       {notificationMessage && <p className="admin-hours-message" role="status">{notificationMessage}</p>}
       <div className={`admin-state ${demoMode?'is-demo':'is-live'}`} role="status"><span className="status-dot" />{demoMode?'Demonstração: reservas e configurações ficam salvas somente neste navegador.':'Produção · agenda em America/Fortaleza'}</div>
+      <form className="mentor-email-settings" onSubmit={saveMentorEmail}><label className="field-label" htmlFor="mentor-notification-email">E-mail para notificações do mentor<input id="mentor-notification-email" type="email" maxLength={254} value={mentorEmail} onChange={event=>setMentorEmail(event.target.value)} placeholder="mentor@exemplo.com" /></label><FlowButton variant="outline" type="submit" text={mentorEmailPending?'Salvando…':'Salvar e-mail'} disabled={mentorEmailPending} />{mentorEmailMessage&&<span role="status">{mentorEmailMessage}</span>}</form>
       <div className="admin-toolbar"><h2>{visibleBookings.length} {bookingView==='past'?'sessões passadas':bookingView==='all'?'sessões encontradas':'próximas sessões'}</h2></div>
       <div className="booking-filters">
         <label className="booking-search">Buscar reservas<input type="search" value={bookingQuery} onChange={e=>setBookingQuery(e.target.value)} placeholder="Startup, nome ou e-mail" /></label>

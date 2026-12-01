@@ -1796,6 +1796,10 @@ body:has(.booking-wrap .axis-step) {
 .booking-actions .flow-button:disabled { opacity: .52; cursor: not-allowed; }
 .google-connection { display: grid; justify-items: end; gap: 6px; }
 .google-connection > span { max-width: 300px; color: #aaa; font-size: 11px; line-height: 1.45; text-align: right; }
+.mentor-email-settings { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 18px 0 26px; }
+.mentor-email-settings .field-label { width: min(100%, 360px); }
+.mentor-email-settings input { min-height: 42px; margin-top: 6px; }
+.mentor-email-settings > span { flex-basis: 100%; color: #aaa; font-size: 12px; }
 .admin-settings fieldset:disabled { opacity: .68; }
 .admin-settings input:disabled,
 .admin-settings select:disabled,

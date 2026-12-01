@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Resend } from 'resend';
 import { MENTOR, TZ } from './constants';
+import { getSupabase } from './integrations';
 
 type BookingDetails = {
   bookingId: string;
@@ -90,7 +91,12 @@ export async function sendBookingEmail(input: BookingEmail): Promise<EmailDelive
   try {
     const template = buildBookingEmail(input);
     const participant = input.email.trim().toLowerCase();
-    const mentor = process.env.MENTOR_EMAIL?.trim().toLowerCase() || '';
+    let configuredMentor = '';
+    try {
+      const { data } = await getSupabase().from('mentor_settings').select('notification_email').limit(1).single();
+      configuredMentor = typeof data?.notification_email === 'string' ? data.notification_email : '';
+    } catch { /* Keep the existing environment fallback if settings cannot be read. */ }
+    const mentor = (configuredMentor || process.env.MENTOR_EMAIL || '').trim().toLowerCase();
     const resend = new Resend(apiKey);
     const delivered = new Map<string, boolean>();
     for (const recipient of new Set([participant, mentor].filter(Boolean))) {
