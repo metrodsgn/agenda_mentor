@@ -2,7 +2,7 @@ import { isIP } from 'node:net';
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
-export type RateLimitScope = 'admin-login' | 'booking' | 'availability';
+export type RateLimitScope = 'admin-login' | 'admin-bookings' | 'booking' | 'availability';
 type Bucket = { startedAt: number; count: number; windowMs: number };
 export type RateLimitResult = { allowed: true } | { allowed: false; retryAfterSeconds: number };
 

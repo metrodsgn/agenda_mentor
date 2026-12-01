@@ -11,6 +11,7 @@ import { datesInMonth, fortalezaMonth, type AvailableDays } from '@/lib/calendar
 import { isValidClockTime } from '@/lib/schedule';
 import { useMonthlyAvailability } from '@/lib/use-monthly-availability';
 import { type Booking, type BookingInput, validateBooking } from '@/lib/booking';
+import { brazilianMobileSchema, caretPositionForDigitCount, emailSchema, formatBrazilianMobile, fullNameSchema, normalizeBrazilianMobile, startupNameSchema, suggestEmailCorrection } from '@/lib/contact-validation';
 
 declare global { interface Window { turnstile?: { render:(element:HTMLElement,options:{sitekey:string;callback:(token:string)=>void;'expired-callback'?:()=>void})=>string } } }
 
@@ -58,10 +59,13 @@ export default function BookingApp() {
   const [startup, setStartup] = useState('');
   const [email, setEmail] = useState('');
   const [whatsapp, setWhatsapp] = useState('');
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [touchedFields, setTouchedFields] = useState<Record<string, boolean>>({});
+  const [emailSuggestion, setEmailSuggestion] = useState<string | null>(null);
   const [privacy, setPrivacy] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState('');
   const [confirmationMessage, setConfirmationMessage] = useState('');
-  const [meetUrl, setMeetUrl] = useState('');
+  const [confirmationEmailMessage, setConfirmationEmailMessage] = useState('');
   const turnstileRef = useRef<HTMLDivElement>(null);
   const [error, setError] = useState('');
   const [bookings, setBookings] = useState<Booking[]>([]);
@@ -83,7 +87,11 @@ export default function BookingApp() {
   const [actionPendingId, setActionPendingId] = useState('');
   const [notificationMessage, setNotificationMessage] = useState('');
   const [bookingQuery, setBookingQuery] = useState('');
-  const [bookingView, setBookingView] = useState<'upcoming' | 'all' | 'past'>('upcoming');
+  const [bookingView, setBookingView] = useState<'pending' | 'upcoming' | 'all' | 'completed' | 'rejected' | 'cancelled' | 'expired'>('pending');
+  const [decisionTarget, setDecisionTarget] = useState<Booking | null>(null);
+  const [decisionAction, setDecisionAction] = useState<'approve' | 'reject'>('approve');
+  const [decisionReason, setDecisionReason] = useState('');
+  const [expandedBookingId, setExpandedBookingId] = useState<string | null>(null);
   const [rescheduleTarget, setRescheduleTarget] = useState<Booking | null>(null);
   const [rescheduleDate, setRescheduleDate] = useState('');
   const [rescheduleTime, setRescheduleTime] = useState('');
@@ -115,16 +123,16 @@ export default function BookingApp() {
   const effectiveAvailabilityOverrides = demoMode ? (savedDemoSettings?.availabilityOverrides ?? availabilityOverrides) : availabilityOverrides;
   const effectiveBuffer = demoMode ? (savedDemoSettings?.buffer ?? buffer) : buffer;
   const effectiveBlockedDates = demoMode && Array.isArray(savedDemoSettings?.blockedDates) ? savedDemoSettings.blockedDates : blockedDates;
-  const confirmedBookings = records.filter(b=>b.status==='confirmed');
+  const pendingRequests = records.filter(b=>b.approvalStatus==='awaiting_approval');
   const todayFortaleza = new Date().toLocaleDateString('en-CA',{timeZone:'America/Fortaleza'});
   const currentTimeFortaleza = new Date().toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'America/Fortaleza'});
-  const visibleBookings = confirmedBookings.filter(booking=>{
+  const visibleBookings = records.filter(booking=>{
     const upcoming=booking.date>todayFortaleza||(booking.date===todayFortaleza&&booking.time>=currentTimeFortaleza);
-    const matchesView=bookingView==='all'||(bookingView==='upcoming'?upcoming:!upcoming);
+    const matchesView=bookingView==='all'||(bookingView==='upcoming'?(booking.approvalStatus==='approved'||!booking.approvalStatus)&&booking.status==='confirmed'&&upcoming:bookingView==='pending'?booking.approvalStatus==='awaiting_approval':bookingView==='completed'?booking.approvalStatus==='completed':bookingView==='rejected'?booking.approvalStatus==='rejected':bookingView==='expired'?booking.approvalStatus==='expired':bookingView==='cancelled'?booking.approvalStatus==='cancelled'||booking.status==='cancelled':(booking.approvalStatus==='approved'||!booking.approvalStatus)&&booking.status==='confirmed'&&!upcoming);
     const query=bookingQuery.trim().toLocaleLowerCase('pt-BR');
     const matchesQuery=!query||[booking.startup,booking.fullName,booking.email,booking.whatsapp,fmtDate(booking.date)].some(value=>value.toLocaleLowerCase('pt-BR').includes(query));
     return matchesView&&matchesQuery;
-  }).sort((a,b)=>bookingView==='past'?(b.date.localeCompare(a.date)||b.time.localeCompare(a.time)):(a.date.localeCompare(b.date)||a.time.localeCompare(b.time)));
+  }).sort((a,b)=>bookingView==='pending'?(a.createdAt.localeCompare(b.createdAt)):(a.date.localeCompare(b.date)||a.time.localeCompare(b.time)));
   const availabilityError = [...Object.values(effectiveAvailability),...Object.values(effectiveAvailabilityOverrides)].some(windows=>{
     const ranges=windows.map(window=>window.split('-').map(value=>{const [hour,minute]=value.split(':').map(Number);return hour*60+minute;}));
     if(ranges.some(([start,end])=>!Number.isFinite(start)||!Number.isFinite(end)||start>=end))return true;
@@ -151,7 +159,7 @@ export default function BookingApp() {
     if (!isAdmin || !adminAuth || demoMode) return;
     fetch('/api/admin/bookings').then(async r=>{const d=await r.json();if(!r.ok)throw new Error(d.error||'Não foi possível carregar os agendamentos.');return d;}).then(d=>{
       if (!Array.isArray(d.bookings)) return;
-      setBookings(d.bookings.map((b: {id:string;start_at:string;full_name:string;startup_name:string;email:string;whatsapp:string;format:'online'|'presencial';priority_1:string;priority_2:string;challenge?:string;status:'confirmed'|'cancelled'})=>({id:b.id,date:b.start_at.slice(0,10),time:new Date(b.start_at).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'America/Fortaleza'}),fullName:b.full_name,startup:b.startup_name,email:b.email,whatsapp:b.whatsapp,format:b.format,priority1:b.priority_1,priority2:b.priority_2,challenge:b.challenge||'',status:b.status,createdAt:'',demo:false})));
+      setBookings(d.bookings.map((b: {id:string;start_at:string;end_at:string;created_at?:string;approval_expires_at?:string|null;approval_status?:Booking['approvalStatus'];decision_note?:string|null;full_name:string;startup_name:string;email:string;whatsapp:string;format:'online'|'presencial';priority_1:string;priority_2:string;challenge?:string;status:'pending'|'confirmed'|'cancelled'})=>({id:b.id,date:new Date(b.start_at).toLocaleDateString('en-CA',{timeZone:'America/Fortaleza'}),time:new Date(b.start_at).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'America/Fortaleza'}),fullName:b.full_name,startup:b.startup_name,email:b.email,whatsapp:b.whatsapp,format:b.format,priority1:b.priority_1,priority2:b.priority_2,challenge:b.challenge||'',status:b.status,approvalStatus:b.approval_status,approvalExpiresAt:b.approval_expires_at||undefined,decisionNote:b.decision_note||null,createdAt:b.created_at||'',demo:false})));
     }).catch(e=>setBookingsLoadError(e instanceof Error?e.message:'Não foi possível carregar os agendamentos.')).finally(()=>setBookingsLoaded(true));
   }, [isAdmin, adminAuth, demoMode]);
   useEffect(() => {
@@ -182,7 +190,7 @@ export default function BookingApp() {
     return Object.fromEntries((datesInMonth(monthKey) || []).map(day => [day, demoSlotsForDate(day).filter(slot => {
       const start = new Date(`${day}T${slot}:00-03:00`).getTime();
       return !records.some(booking => {
-        if (booking.status !== 'confirmed') return false;
+        if (booking.status !== 'confirmed' && booking.status !== 'pending') return false;
         const bookedStart = new Date(`${booking.date}T${booking.time}:00-03:00`).getTime();
         return bookedStart < start + 60 * 60_000 && bookedStart + 60 * 60_000 > start;
       });
@@ -211,10 +219,11 @@ export default function BookingApp() {
     setStartup('');
     setEmail('');
     setWhatsapp('');
+    setFieldErrors({});setTouchedFields({});setEmailSuggestion(null);
     setPrivacy(false);
     setTurnstileToken('');
     setConfirmationMessage('');
-    setMeetUrl('');
+    setConfirmationEmailMessage('');
     setError('');
     setNow(Date.now());
     window.scrollTo({ top: 0, behavior: 'instant' });
@@ -235,34 +244,101 @@ export default function BookingApp() {
       setDate(candidate); setTime(''); setError('');
     }
   };
+  const validateContactField = (field: string, value: string) => {
+    const result = field === 'fullName' ? fullNameSchema.safeParse(value)
+      : field === 'startup' ? startupNameSchema.safeParse(value)
+        : field === 'email' ? emailSchema.safeParse(value)
+          : field === 'whatsapp' ? brazilianMobileSchema.safeParse(value) : null;
+    const error = result && !result.success ? result.error.issues[0]?.message || 'Confira este campo.' : '';
+    setFieldErrors(current => ({ ...current, [field]: error }));
+    if (field === 'email') setEmailSuggestion(result?.success ? suggestEmailCorrection(value) : null);
+    return !error;
+  };
+  const handlePhoneChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const element = event.currentTarget;
+    const cursor = element.selectionStart ?? element.value.length;
+    const rawDigits = element.value.replace(/\D/g, '');
+    const explicitPrefix = /^\s*(?:\+55|0055)/.test(element.value);
+    const prefixLength = rawDigits.startsWith('0055') && (explicitPrefix || rawDigits.length > 11) ? 4 : rawDigits.startsWith('55') && (explicitPrefix || rawDigits.length > 11) ? 2 : 0;
+    const digitsBeforeCursor = Math.max(0, element.value.slice(0, cursor).replace(/\D/g, '').length - prefixLength);
+    const formatted = formatBrazilianMobile(element.value);
+    setWhatsapp(formatted);
+    if (touchedFields.whatsapp) validateContactField('whatsapp', formatted);
+    window.requestAnimationFrame(() => {
+      const position = caretPositionForDigitCount(formatted, digitsBeforeCursor);
+      element.setSelectionRange(position, position);
+    });
+  };
   const submit = async () => {
+    const fields = { fullName, startup, email, whatsapp };
+    setTouchedFields({ fullName: true, startup: true, email: true, whatsapp: true });
+    const invalid = Object.entries(fields).filter(([field, value]) => !validateContactField(field, value));
+    if (invalid.length) {
+      window.setTimeout(() => document.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(), 0);
+      setError('Revise os campos destacados antes de enviar.');
+      return;
+    }
     setError('');
-    if (!privacy) return setError('Para continuar, aceite o aviso de privacidade.');
+    if (!privacy) return setError('Leia e aceite o aviso de privacidade para continuar.');
     if (!selectedTimeAvailable) { setError('Consulte novamente os horários disponíveis e selecione um horário livre.'); setStep(1); monthlyAvailability.refresh(); return; }
-    const input: BookingInput = { date, time, format, priority1, priority2, challenge, fullName, startup, email, whatsapp };
+    const normalizedPhone = normalizeBrazilianMobile(whatsapp);
+    if (!normalizedPhone) return;
+    const input: BookingInput = { date, time, format, priority1, priority2, challenge: challenge.trim(), fullName: fullName.trim().replace(/\s+/g, ' '), startup: startup.trim().replace(/\s+/g, ' '), email: email.trim().toLowerCase(), whatsapp: normalizedPhone };
     try {
       if (!demoMode) {
         const response = await fetch('/api/bookings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...input, idempotencyKey: crypto.randomUUID(), privacy: true, turnstileToken }) });
         const result = await response.json();
         if (!response.ok) {
           if (response.status === 409) { monthlyAvailability.refresh(); setStep(1); setTime(''); }
-          throw new Error(result.error || 'Não foi possível concluir agora.');
+          throw new Error(result.error || 'Não foi possível enviar agora.');
         }
         monthlyAvailability.refresh();
-        setMeetUrl(typeof result.meetUrl==='string'?result.meetUrl:'');setConfirmationMessage(result.emailSent?'O evento foi criado e a confirmação foi enviada para o seu e-mail.':'O evento foi criado, mas não foi possível confirmar o envio do e-mail. Consulte a agenda ou entre em contato com o mentor.'); setStep(4); return;
+        const delivery = result.delivery as { participant?: boolean; mentor?: boolean } | undefined;
+        setConfirmationMessage('Sua solicitação foi encaminhada ao mentor e está aguardando aprovação.');
+        setConfirmationEmailMessage(delivery?.participant
+          ? 'O Resend aceitou o e-mail de recebimento para envio; isso não confirma a entrega na caixa de entrada. Quando houver uma decisão, uma notificação também será solicitada por e-mail.'
+          : 'Não foi possível confirmar a aceitação do e-mail de recebimento. Sua solicitação foi registrada; confira sua caixa de entrada mais tarde ou entre em contato com o mentor.');
+        setStep(4); return;
       }
       validateBooking(input, records, demoSlotsForDate(date));
-      const booking: Booking = { ...input, id: crypto.randomUUID(), status: 'confirmed', createdAt: new Date().toISOString(), demo: true };
+      const booking: Booking = { ...input, id: crypto.randomUUID(), status: 'pending', approvalStatus: 'awaiting_approval', createdAt: new Date().toISOString(), demo: true };
       updateBookings([...records, booking]);
+      setConfirmationMessage('Solicitação enviada com sucesso! Sua solicitação foi encaminhada ao mentor e está aguardando aprovação. Você receberá uma notificação por e-mail assim que houver uma resposta.');
+      setConfirmationEmailMessage('');
       setStep(4);
-    } catch (e) { setError(e instanceof Error ? e.message : 'Não foi possível concluir.'); }
+    } catch (e) { setError(e instanceof Error ? e.message : 'Não foi possível enviar a solicitação.'); }
   };
+  const openDecision = (booking: Booking, action: 'approve' | 'reject') => { setDecisionTarget(booking); setDecisionAction(action); setDecisionReason(''); };
+  const decideBooking = async () => {
+    if (!decisionTarget) return;
+    const target = decisionTarget;
+    setActionPendingId(target.id); setError(''); setNotificationMessage('');
+    try {
+      if (demoMode) {
+        const next = records.map(booking => booking.id !== target.id ? booking : decisionAction === 'approve'
+          ? { ...booking, status: 'confirmed' as const, approvalStatus: 'approved' as const }
+          : { ...booking, status: 'cancelled' as const, approvalStatus: 'rejected' as const, decisionNote: decisionReason.trim() || null });
+        updateBookings(next);
+      } else {
+        const response = await fetch('/api/admin/bookings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: target.id, action: decisionAction, reason: decisionReason.trim() }) });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Não foi possível registrar a decisão.');
+        setBookings(current => current.map(booking => booking.id !== target.id ? booking : decisionAction === 'approve'
+          ? { ...booking, status: 'confirmed', approvalStatus: 'approved' }
+          : { ...booking, status: 'cancelled', approvalStatus: 'rejected', decisionNote: decisionReason.trim() || null }));
+        setNotificationMessage(data.warning || (data.emailAccepted ? 'Decisão registrada. O Resend aceitou os e-mails para envio; isso não confirma a entrega na caixa de entrada.' : 'Decisão registrada, mas o Resend não aceitou todos os e-mails.'));
+      }
+      setDecisionTarget(null);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Não foi possível registrar a decisão.'); }
+    finally { setActionPendingId(''); }
+  };
+
   const cancel = async (id: string) => {
     const booking=records.find(item=>item.id===id);if(!booking)return;
     if(!window.confirm(`Cancelar a mentoria de ${booking.startup} em ${fmtDate(booking.date)} às ${booking.time}?`))return;
     setActionPendingId(id);setError('');setNotificationMessage('');
     try {
-      if (!demoMode) { const response = await fetch('/api/admin/bookings',{method:'DELETE',headers:{'content-type':'application/json'},body:JSON.stringify({id})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Falha ao cancelar.');setNotificationMessage(typeof data.warning==='string'?data.warning:data.emailSent?'Cancelamento concluído. E-mails enviados ao participante e ao mentor.':'');setBookings(current=>current.map(b=>b.id===id?{...b,status:'cancelled'}:b));return; }
+      if (!demoMode) { const response = await fetch('/api/admin/bookings',{method:'DELETE',headers:{'content-type':'application/json'},body:JSON.stringify({id})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Falha ao cancelar.');setNotificationMessage(typeof data.warning==='string'?data.warning:data.emailAccepted?'Cancelamento concluído. O Resend aceitou os e-mails para envio; isso não confirma a entrega na caixa de entrada.':'');setBookings(current=>current.map(b=>b.id===id?{...b,status:'cancelled'}:b));return; }
       updateBookings(records.map(b => b.id === id ? { ...b, status: 'cancelled' } : b));
     } catch(e) { setError(e instanceof Error?e.message:'Falha ao cancelar.'); }
     finally { setActionPendingId(''); }
@@ -285,7 +361,7 @@ export default function BookingApp() {
     if(!rescheduleTarget||!rescheduleDate||!rescheduleTime)return;
     setReschedulePending(true);setRescheduleError('');setNotificationMessage('');
     try {
-      if(!demoMode){const response=await fetch('/api/admin/bookings',{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({id:rescheduleTarget.id,date:rescheduleDate,time:rescheduleTime})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Falha ao reagendar.');setNotificationMessage(typeof data.warning==='string'?data.warning:data.emailSent?'Reagendamento concluído. E-mails enviados ao participante e ao mentor.':'');}
+      if(!demoMode){const response=await fetch('/api/admin/bookings',{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({id:rescheduleTarget.id,date:rescheduleDate,time:rescheduleTime})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Falha ao reagendar.');setNotificationMessage(typeof data.warning==='string'?data.warning:data.emailAccepted?'Reagendamento concluído. O Resend aceitou os e-mails para envio; isso não confirma a entrega na caixa de entrada.':'');}
       updateBookings(records.map(b=>b.id===rescheduleTarget.id?{...b,date:rescheduleDate,time:rescheduleTime}:b));setRescheduleTarget(null);
     } catch(e) { setRescheduleError(e instanceof Error?e.message:'Falha ao reagendar.'); }
     finally { setReschedulePending(false); }
@@ -379,13 +455,24 @@ export default function BookingApp() {
       {notificationMessage && <p className="admin-hours-message" role="status">{notificationMessage}</p>}
       <div className={`admin-state ${demoMode?'is-demo':'is-live'}`} role="status"><span className="status-dot" />{demoMode?'Demonstração: reservas e configurações ficam salvas somente neste navegador.':'Produção · agenda em America/Fortaleza'}</div>
       <form className="mentor-email-settings" onSubmit={saveMentorEmail}><label className="field-label" htmlFor="mentor-notification-email">E-mail para notificações do mentor<input id="mentor-notification-email" type="email" maxLength={254} value={mentorEmail} onChange={event=>setMentorEmail(event.target.value)} placeholder="mentor@exemplo.com" /></label><FlowButton variant="outline" type="submit" text={mentorEmailPending?'Salvando…':'Salvar e-mail'} disabled={mentorEmailPending} />{mentorEmailMessage&&<span role="status">{mentorEmailMessage}</span>}</form>
-      <div className="admin-toolbar"><h2>{visibleBookings.length} {bookingView==='past'?'sessões passadas':bookingView==='all'?'sessões encontradas':'próximas sessões'}</h2></div>
+      <div className="admin-toolbar"><h2>{bookingView === 'pending' ? `${pendingRequests.length} solicitações aguardando aprovação` : `${visibleBookings.length} ${bookingView==='upcoming'?'próximas mentorias':bookingView==='completed'?'mentorias concluídas':bookingView==='rejected'?'solicitações recusadas':bookingView==='cancelled'?'mentorias canceladas':bookingView==='expired'?'solicitações expiradas':'registros encontrados'}`}</h2></div>
       <div className="booking-filters">
-        <label className="booking-search">Buscar reservas<input type="search" value={bookingQuery} onChange={e=>setBookingQuery(e.target.value)} placeholder="Startup, nome ou e-mail" /></label>
-        <label className="booking-period">Período<select value={bookingView} onChange={e=>setBookingView(e.target.value as 'upcoming'|'all'|'past')}><option value="upcoming">Próximas</option><option value="all">Todas</option><option value="past">Passadas</option></select></label>
+        <label className="booking-search">Buscar solicitações e mentorias<input type="search" value={bookingQuery} onChange={e=>setBookingQuery(e.target.value)} placeholder="Startup, nome ou e-mail" /></label>
+        <label className="booking-period">Status<select value={bookingView} onChange={e=>setBookingView(e.target.value as typeof bookingView)}><option value="pending">Aguardando aprovação ({pendingRequests.length})</option><option value="upcoming">Próximas mentorias</option><option value="all">Todas</option><option value="completed">Concluídas</option><option value="rejected">Recusadas</option><option value="cancelled">Canceladas</option><option value="expired">Expiradas</option></select></label>
       </div>
       {error&&<p className="form-error" role="alert">{error}</p>}
-      {bookingsLoading ? <div className="admin-loading" role="status">Carregando agendamentos…</div> : bookingsLoadError ? <div className="admin-loading is-error" role="alert"><p>{bookingsLoadError}</p><FlowButton variant="outline" text="Tentar novamente" onClick={()=>window.location.reload()}/></div> : visibleBookings.length===0 ? <div className="empty-state"><p>{confirmedBookings.length===0?'Nenhuma mentoria agendada':'Nenhuma reserva neste filtro'}</p><span>{demoMode?'As reservas de demonstração aparecem somente neste navegador.':'Quando houver sessões correspondentes, elas aparecerão aqui.'}</span></div> : <div className="booking-list">{visibleBookings.map(b=><article className="admin-booking" key={b.id}><div className="booking-date"><strong>{new Date(`${b.date}T12:00:00-03:00`).getDate()}</strong><span>{new Date(`${b.date}T12:00:00-03:00`).toLocaleDateString('pt-BR',{month:'short',timeZone:'America/Fortaleza'})}</span></div><div className="booking-info"><h3>{b.startup}</h3><p>{b.fullName} · {b.email}</p><p>{fmtDate(b.date)} às {b.time} · {b.format==='online'?'Online':'Presencial'}</p><small>{AXES.find(a=>a.id===b.priority1)?.title} / {AXES.find(a=>a.id===b.priority2)?.title}</small></div><div className="booking-actions"><FlowButton variant="outline" text={actionPendingId===b.id?'Aguarde…':'Reagendar'} disabled={actionPendingId===b.id} onClick={()=>startReschedule(b)} /><FlowButton variant="outline" text={actionPendingId===b.id?'Aguarde…':'Cancelar'} disabled={actionPendingId===b.id} onClick={()=>cancel(b.id)} /></div></article>)}</div>}
+      {bookingsLoading ? <div className="admin-loading" role="status">Carregando agendamentos…</div> : bookingsLoadError ? <div className="admin-loading is-error" role="alert"><p>{bookingsLoadError}</p><FlowButton variant="outline" text="Tentar novamente" onClick={()=>window.location.reload()}/></div> : visibleBookings.length===0 ? <div className="empty-state"><p>{bookingView==='pending'?'Nenhuma solicitação aguardando aprovação':records.length===0?'Nenhuma mentoria ou solicitação':'Nenhum registro neste filtro'}</p><span>{demoMode?'As solicitações de demonstração aparecem somente neste navegador.':'Quando houver registros correspondentes, eles aparecerão aqui.'}</span></div> : <div className="booking-list">{visibleBookings.map(b=>{
+        const waiting = b.approvalStatus === 'awaiting_approval';
+        const expanded = expandedBookingId === b.id;
+        const statusLabel = waiting ? 'Aguardando aprovação' : b.approvalStatus === 'rejected' ? 'Recusada' : b.approvalStatus === 'expired' ? 'Expirada' : b.approvalStatus === 'completed' ? 'Concluída' : b.approvalStatus === 'cancelled' || b.status === 'cancelled' ? 'Cancelada' : 'Confirmada';
+        return <article className={`admin-booking ${waiting?'is-awaiting-approval':''}`} key={b.id}>
+          <div className="booking-date"><strong>{new Date(`${b.date}T12:00:00-03:00`).getDate()}</strong><span>{new Date(`${b.date}T12:00:00-03:00`).toLocaleDateString('pt-BR',{month:'short',timeZone:'America/Fortaleza'})}</span></div>
+          <div className="booking-info"><h3>{b.startup}</h3><p>{b.fullName} · {b.email}</p><p>{fmtDate(b.date)} às {b.time} · {b.format==='online'?'Online':'Presencial'}</p><span className={`booking-status ${waiting?'is-pending':statusLabel==='Confirmada'?'is-confirmed':statusLabel==='Recusada'?'is-rejected':'is-neutral'}`}>{statusLabel}</span>
+            {expanded&&<div className="booking-request-details"><p><strong>WhatsApp:</strong> {b.whatsapp}</p><p><strong>Eixos:</strong> {AXES.find(a=>a.id===b.priority1)?.title} / {AXES.find(a=>a.id===b.priority2)?.title}</p><p><strong>Desafio:</strong> {b.challenge||'Não informado'}</p><p><strong>Enviada:</strong> {b.createdAt?new Date(b.createdAt).toLocaleString('pt-BR',{timeZone:'America/Fortaleza'}):'Demonstração local'}</p>{b.approvalExpiresAt&&waiting&&<p><strong>Prazo para resposta:</strong> {new Date(b.approvalExpiresAt).toLocaleString('pt-BR',{timeZone:'America/Fortaleza'})}</p>}{b.decisionNote&&<p><strong>Motivo da recusa:</strong> {b.decisionNote}</p>}</div>}
+          </div>
+          <div className="booking-actions">{waiting?<><FlowButton variant="outline" text={expanded?'Ocultar detalhes':'Visualizar detalhes'} aria-expanded={expanded} onClick={()=>setExpandedBookingId(expanded?null:b.id)} /><FlowButton variant="brand" text="Aceitar mentoria" disabled={actionPendingId===b.id} onClick={()=>openDecision(b,'approve')} /><FlowButton className="destructive-action" variant="outline" text="Recusar mentoria" disabled={actionPendingId===b.id} onClick={()=>openDecision(b,'reject')} /></>:b.status==='confirmed'?<><FlowButton variant="outline" text="Reagendar" disabled={actionPendingId===b.id} onClick={()=>startReschedule(b)} /><FlowButton className="destructive-action" variant="outline" text="Cancelar" disabled={actionPendingId===b.id} onClick={()=>cancel(b.id)} /></>:<FlowButton variant="outline" text={expanded?'Ocultar detalhes':'Visualizar detalhes'} aria-expanded={expanded} onClick={()=>setExpandedBookingId(expanded?null:b.id)} />}</div>
+        </article>;
+      })}</div>}
       <section className="admin-settings"><h2>Disponibilidade</h2><p>Fuso horário America/Fortaleza · sessões de 60 minutos.</p>
         {settingsLoading||!settingsReady ? <div className="admin-loading" role="status">Carregando disponibilidade…</div> : settingsLoadError ? <div className="admin-loading is-error" role="alert"><p>{settingsLoadError}</p><FlowButton variant="outline" text="Tentar novamente" onClick={()=>window.location.reload()}/></div> : <form className="settings-form" onSubmit={saveSettings}>
           <div className="admin-hours-layout">
@@ -421,9 +508,10 @@ export default function BookingApp() {
           <FlowButton variant="brand" type="submit" text={settingsPending?'Salvando…':'Salvar disponibilidade'} disabled={settingsPending||settingsLoading||availabilityError}/>
         </form>}
       </section>
+      {decisionTarget&&<div className="admin-modal-backdrop" onMouseDown={event=>{if(event.target===event.currentTarget&&actionPendingId!==decisionTarget.id)setDecisionTarget(null);}}><section className="admin-modal" role="dialog" aria-modal="true" aria-labelledby="decision-title"><button type="button" className="modal-close" aria-label="Fechar" disabled={actionPendingId===decisionTarget.id} onClick={()=>setDecisionTarget(null)}>×</button><p className="overline">DECISÃO DA MENTORIA</p><h2 id="decision-title">{decisionAction==='approve'?'Aceitar mentoria?':'Recusar mentoria?'}</h2><p>{decisionAction==='approve'?'O sistema verificará novamente a agenda e só confirmará após criar o evento no Google Calendar.':'A solicitação será recusada e o horário será liberado.'}</p>{decisionAction==='reject'&&<><label className="field-label" htmlFor="decision-reason">Motivo opcional<input id="decision-reason" maxLength={1000} value={decisionReason} onChange={event=>setDecisionReason(event.target.value)} placeholder="Será enviado ao participante se informado" /></label><p>O motivo será incluído no e-mail de recusa enviado ao participante.</p></>}<div className="modal-actions"><FlowButton variant="outline" text="Voltar" disabled={actionPendingId===decisionTarget.id} onClick={()=>setDecisionTarget(null)} /><FlowButton variant={decisionAction==='approve'?'brand':'outline'} className={decisionAction==='reject'?'destructive-action':''} text={actionPendingId===decisionTarget.id?'Processando…':decisionAction==='approve'?'Confirmar aprovação':'Confirmar recusa'} disabled={actionPendingId===decisionTarget.id} onClick={decideBooking}/></div></section></div>}
       {rescheduleTarget&&<div className="admin-modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget&&!reschedulePending)setRescheduleTarget(null);}}><section className="admin-modal" role="dialog" aria-modal="true" aria-labelledby="reschedule-title"><button type="button" className="modal-close" aria-label="Fechar" disabled={reschedulePending} onClick={()=>setRescheduleTarget(null)}>×</button><p className="overline">ALTERAR AGENDAMENTO</p><h2 id="reschedule-title">{rescheduleTarget.startup}</h2><p>Escolha uma nova data e um horário disponível.</p><label className="field-label">Data<input disabled={reschedulePending} type="date" min={todayFortaleza} value={rescheduleDate} onChange={e=>{setRescheduleDate(e.target.value);setRescheduleTime('');setRescheduleError('');}}/></label><fieldset className="reschedule-slots"><legend>Horários disponíveis</legend>{demoMode?(demoRescheduleSlots.length?demoRescheduleSlots.map(slot=><button type="button" key={slot} aria-pressed={rescheduleTime===slot} className={rescheduleTime===slot?'selected':''} disabled={reschedulePending} onClick={()=>setRescheduleTime(slot)}>{slot}</button>):<p>{rescheduleDate?'Nenhum horário disponível nesta data.':'Escolha uma data.'}</p>):rescheduleSlotsLoading?<p role="status">Consultando horários…</p>:rescheduleSlots.length?rescheduleSlots.map(slot=><button type="button" key={slot} aria-pressed={rescheduleTime===slot} className={rescheduleTime===slot?'selected':''} disabled={reschedulePending} onClick={()=>setRescheduleTime(slot)}>{slot}</button>):<p>{rescheduleDate?'Nenhum horário disponível nesta data.':'Escolha uma data.'}</p>}</fieldset>{rescheduleError&&<p className="form-error" role="alert">{rescheduleError}</p>}<div className="modal-actions"><FlowButton variant="outline" text="Voltar" disabled={reschedulePending} onClick={()=>setRescheduleTarget(null)}/><FlowButton variant="brand" text={reschedulePending?'Salvando…':'Confirmar novo horário'} disabled={reschedulePending||(!demoMode&&rescheduleSlotsLoading)||!rescheduleTime} onClick={reschedule}/></div></section></div>}
     </section> : <section className="booking-wrap">
-      <div className="page-intro"><div><p className="overline">PARTEC / UFC</p><h1>{step === 4 ? 'Agendamento confirmado.' : 'Agende sua mentoria.'}</h1><p className="intro">Uma conversa estratégica com {MENTOR}.<br />Para startups e spin-offs incubadas no PARTEC/UFC.</p></div><div className="mentor-mark" aria-label="Sem fotografia disponível">HM</div></div>
+      <div className="page-intro"><div><p className="overline">PARTEC / UFC</p><h1>{step === 4 ? 'Solicitação enviada.' : 'Agende sua mentoria.'}</h1><p className="intro">Uma conversa estratégica com {MENTOR}.<br />Para startups e spin-offs incubadas no PARTEC/UFC.</p></div><div className="mentor-mark" aria-label="Sem fotografia disponível">HM</div></div>
       {step < 4 && <div className="steps">{['Data e horário', 'Eixos', 'Seus dados'].map((label,i)=><div className={`step ${step===i+1?'active':''} ${step>i+1?'done':''}`} key={label}><span>{step>i+1?'✓':i+1}</span>{label}</div>)}</div>}
       {step===1 && <div className="step-content">
         <div className="step-title"><h2>Quando podemos conversar?</h2><span className="duration"><span aria-hidden="true">◷</span> 60 min</span></div>
@@ -440,8 +528,8 @@ export default function BookingApp() {
         </div>
       </div>}
       {step===2 && <div className="step-content axis-step" style={{borderTop: 0}}><div className="step-title"><div><h2>O que é mais importante agora?</h2></div></div><p className="section-hint">Escolha dois eixos para orientar a conversa. O primeiro será o principal; o segundo, complementar.</p><div className="axis-picker"><div className="axis-picker-heading"><span>Os cinco eixos da mentoria</span><span>{priority1&&priority2?'2 selecionados':priority1?'1 de 2 selecionado':'Selecione 2'}</span></div><div className="axis-cards">{AXES.map((axis,i)=>{const rank=priority1===axis.id?1:priority2===axis.id?2:0;const priorityLabel=rank===1?'Eixo principal':rank===2?'Eixo complementar':'Não selecionado';return <button type="button" key={axis.id} aria-pressed={rank>0} aria-label={`${axis.title}. ${priorityLabel}`} onClick={()=>selectAxis(axis.id)} className={`axis-card ${rank?'axis-card-selected':''} ${rank===1?'axis-card-primary':''}`}><span className="axis-card-number">0{i+1}</span><span className="axis-card-title">{axis.title}</span><span className="axis-card-rank">{rank?`0${rank}`:'＋'}</span><span className="axis-card-state">{rank===1?'Principal':rank===2?'Complementar':'Selecionar eixo'}</span></button>})}<label className="field-label challenge-field"><span className="field-label-heading"><span>Conte um pouco sobre seu principal desafio</span><span>Opcional</span></span><textarea ref={challengeRef} value={challenge} onChange={e=>setChallenge(e.target.value)} maxLength={500} placeholder="O que você gostaria de levar desta conversa?" rows={3}/></label></div><p className="axis-picker-note">Toque em um eixo selecionado para trocar sua prioridade.</p></div><div className="step-actions sticky-actions"><FlowButton variant="outline" text="Voltar" onClick={()=>setStep(1)} /><FlowButton variant="brand" text="Continuar" disabled={!priority1||!priority2} onClick={()=>setStep(3)} /></div></div>}
-      {step===3 && <div className="step-content"><div className="step-title"><div><h2>Seus dados para confirmar.</h2></div></div><div className="confirm-layout"><div className="form-grid"><label className="field-label">Nome completo<input value={fullName} onChange={e=>setFullName(e.target.value)} autoComplete="name" required/></label><label className="field-label">Nome da startup<input value={startup} onChange={e=>setStartup(e.target.value)} autoComplete="organization" required/></label><label className="field-label">E-mail<input type="email" value={email} onChange={e=>setEmail(e.target.value)} autoComplete="email" required/></label><label className="field-label">WhatsApp<input type="tel" value={whatsapp} onChange={e=>setWhatsapp(e.target.value)} autoComplete="tel" placeholder="(85) 99999-9999" required/></label><label className="privacy-check"><input type="checkbox" checked={privacy} onChange={e=>setPrivacy(e.target.checked)}/><span>Li e aceito o <Link href="/privacidade" target="_blank">aviso de privacidade</Link> e autorizo o uso dos meus dados para organizar esta mentoria.</span></label>{process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY&&<div className="captcha-field"><Script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" strategy="afterInteractive" onReady={renderTurnstile}/><div ref={turnstileRef}/></div>}</div><aside className="summary summary-columns"><p className="overline">RESUMO</p><div className="summary-booking"><h3>{MENTOR}</h3><p>{fmtDate(date)} às {time}</p><p>{DURATION_MINUTES} minutos · {format==='online'?'Online':'Presencial'}</p><hr/><small>PRIORIDADE 1</small><p>{AXES.find(a=>a.id===priority1)?.title}</p><small>PRIORIDADE 2</small><p>{AXES.find(a=>a.id===priority2)?.title}</p></div><div className="summary-user"><small>SEUS DADOS</small><p><strong>Nome:</strong> {fullName || '—'}</p><p><strong>Startup:</strong> {startup || '—'}</p><p><strong>E-mail:</strong> {email || '—'}</p><p><strong>WhatsApp:</strong> {whatsapp || '—'}</p></div></aside></div>{error&&<p className="form-error" role="alert">{error}</p>}<div className="step-actions"><FlowButton variant="outline" text="Voltar" onClick={()=>setStep(2)} /><FlowButton variant="brand" text="Confirmar agendamento" onClick={submit} /></div><p className="privacy-note">Seus dados serão usados somente para organizar esta mentoria.</p></div>}
-      {step===4 && <div className="step-content success"><div className="success-icon"><Icon name="check"/></div><h2>Obrigado, {fullName.split(' ')[0]}.</h2><p>{demoMode?'Seu horário foi registrado somente nesta demonstração. Nenhum evento foi criado nem e-mail enviado.':confirmationMessage}</p>{meetUrl&&<p><a className="meet-link" href={meetUrl} target="_blank" rel="noreferrer">Abrir Google Meet ↗</a></p>}<div className="summary success-summary"><h3>{MENTOR}</h3><p>{fmtDate(date)} às {time} · 60 minutos</p><p>{format==='online'?'Online':'Presencial'}</p></div><FlowButton variant="brand" text="Voltar ao início" onClick={resetBooking} /></div>}
+      {step===3 && <div className="step-content"><div className="step-title"><div><h2>Seus dados para solicitar.</h2></div></div><div className="confirm-layout"><div className="form-grid"><label className="field-label" htmlFor="booking-full-name">Nome completo <span className="required-label">Obrigatório</span><input id="booking-full-name" value={fullName} maxLength={120} onChange={event=>{setFullName(event.target.value);if(touchedFields.fullName)validateContactField('fullName',event.target.value);}} onBlur={event=>{setTouchedFields(current=>({...current,fullName:true}));validateContactField('fullName',event.target.value);}} aria-invalid={Boolean(fieldErrors.fullName)} aria-describedby={fieldErrors.fullName?'booking-full-name-error':undefined} autoComplete="name" required/>{fieldErrors.fullName&&<span id="booking-full-name-error" className="field-error" role="alert">{fieldErrors.fullName}</span>}</label><label className="field-label" htmlFor="booking-startup">Nome da startup <span className="required-label">Obrigatório</span><input id="booking-startup" value={startup} maxLength={120} onChange={event=>{setStartup(event.target.value);if(touchedFields.startup)validateContactField('startup',event.target.value);}} onBlur={event=>{setTouchedFields(current=>({...current,startup:true}));validateContactField('startup',event.target.value);}} aria-invalid={Boolean(fieldErrors.startup)} aria-describedby={fieldErrors.startup?'booking-startup-error':undefined} autoComplete="organization" required/>{fieldErrors.startup&&<span id="booking-startup-error" className="field-error" role="alert">{fieldErrors.startup}</span>}</label><label className="field-label" htmlFor="booking-email">E-mail <span className="required-label">Obrigatório</span><input id="booking-email" type="email" inputMode="email" value={email} maxLength={254} onChange={event=>{setEmail(event.target.value);if(touchedFields.email)validateContactField('email',event.target.value);}} onBlur={event=>{setTouchedFields(current=>({...current,email:true}));validateContactField('email',event.target.value);}} aria-invalid={Boolean(fieldErrors.email)} aria-describedby={fieldErrors.email?'booking-email-error':emailSuggestion?'booking-email-suggestion':undefined} autoComplete="email" required/>{fieldErrors.email&&<span id="booking-email-error" className="field-error" role="alert">{fieldErrors.email}</span>}{emailSuggestion&&!fieldErrors.email&&<span id="booking-email-suggestion" className="email-suggestion">Você quis dizer <button type="button" onClick={()=>{setEmail(emailSuggestion);setEmailSuggestion(null);setFieldErrors(current=>({...current,email:''}));}}>{emailSuggestion}</button>?</span>}</label><label className="field-label" htmlFor="booking-whatsapp">WhatsApp <span className="required-label">Obrigatório</span><input id="booking-whatsapp" type="tel" inputMode="tel" value={whatsapp} maxLength={18} onChange={handlePhoneChange} onBlur={event=>{setTouchedFields(current=>({...current,whatsapp:true}));validateContactField('whatsapp',event.target.value);}} aria-invalid={Boolean(fieldErrors.whatsapp)} aria-describedby={fieldErrors.whatsapp?'booking-whatsapp-error':'booking-whatsapp-hint'} autoComplete="tel-national" placeholder="(85) 99999-9999" required/><span id="booking-whatsapp-hint" className="field-hint">🇧🇷 +55 · Informe seu WhatsApp com DDD.</span>{fieldErrors.whatsapp&&<span id="booking-whatsapp-error" className="field-error" role="alert">{fieldErrors.whatsapp}</span>}</label><label className="privacy-check"><input type="checkbox" checked={privacy} onChange={e=>setPrivacy(e.target.checked)} required/><span>Li o <Link href="/privacidade" target="_blank" rel="noreferrer">aviso de privacidade</Link> e autorizo o tratamento dos dados necessários para analisar e organizar esta mentoria.</span></label>{process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY&&<div className="captcha-field"><Script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" strategy="afterInteractive" onReady={renderTurnstile}/><div ref={turnstileRef}/></div>}</div><aside className="summary summary-columns"><p className="overline">RESUMO</p><div className="summary-booking"><h3>{MENTOR}</h3><p>{fmtDate(date)} às {time}</p><p>{DURATION_MINUTES} minutos · {format==='online'?'Online':'Presencial'}</p><hr/><small>PRIORIDADE 1</small><p>{AXES.find(a=>a.id===priority1)?.title}</p><small>PRIORIDADE 2</small><p>{AXES.find(a=>a.id===priority2)?.title}</p></div><div className="summary-user"><small>SEUS DADOS</small><p><strong>Nome:</strong> {fullName || '—'}</p><p><strong>Startup:</strong> {startup || '—'}</p><p><strong>E-mail:</strong> {email || '—'}</p><p><strong>WhatsApp:</strong> {whatsapp || '—'}</p></div></aside></div>{error&&<p className="form-error" role="alert">{error}</p>}<div className="step-actions"><FlowButton variant="outline" text="Voltar" onClick={()=>setStep(2)} /><FlowButton variant="brand" text="Enviar solicitação" onClick={submit} /></div><p className="privacy-note">Seus dados serão usados somente para organizar esta mentoria.</p></div>}
+      {step===4 && <div className="step-content success"><div className="success-icon"><Icon name="check"/></div><h2>{demoMode?'Solicitação demonstrativa registrada.':'Solicitação enviada com sucesso!'}</h2><p>{demoMode?'Esta solicitação foi salva somente neste navegador e não foi encaminhada ao mentor.':confirmationMessage}</p>{confirmationEmailMessage&&<p role="status">{confirmationEmailMessage}</p>}<div className="summary success-summary"><h3>Resumo da solicitação</h3><p>{fmtDate(date)} às {time} · {DURATION_MINUTES} minutos</p><p>{format==='online'?'Online':'Presencial'}</p><hr/><small>PRIORIDADE 1</small><p>{AXES.find(a=>a.id===priority1)?.title}</p><small>PRIORIDADE 2</small><p>{AXES.find(a=>a.id===priority2)?.title}</p><p className="approval-pending-label">Aguardando aprovação do mentor</p></div><FlowButton variant="brand" text="Voltar ao início" onClick={resetBooking} /></div>}
       <footer className="site-footer"><span>PARTEC · UFC</span><span>Mentoria para startups e spin-offs incubadas</span><Link href="/privacidade">Privacidade</Link></footer>
     </section>}
   </main>;

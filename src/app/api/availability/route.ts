@@ -6,6 +6,7 @@ import { isValidIsoDate } from '@/lib/schedule';
 import { reconcileAbandonedBookings } from '@/lib/booking-recovery';
 import { availabilityRange, availabilitySettingsSchema, calculateAvailableDays, datesInMonth, type AvailableDays } from '@/lib/availability-slots';
 import { getMonthlyAvailability } from '@/lib/monthly-availability-cache';
+import { sweepBookingLifecycle } from '@/lib/booking-approval';
 
 const unavailable = () => NextResponse.json({ error: 'Availability temporarily unavailable.' }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
 
@@ -25,6 +26,7 @@ export async function GET(request: NextRequest) {
   try {
     const load = async (): Promise<AvailableDays> => {
       const db = getSupabase();
+      if (!await sweepBookingLifecycle(db)) throw new Error('Could not expire old requests.');
       const calendar = await getCalendarClient();
       if (!await reconcileAbandonedBookings(db, calendar)) throw new Error('Could not reconcile pending bookings.');
       const { data: settings, error: settingsError } = await db.from('mentor_settings').select('availability,availability_overrides,blocked_dates,session_buffer_minutes').limit(1).single();

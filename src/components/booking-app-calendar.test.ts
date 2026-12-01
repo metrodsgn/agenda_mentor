@@ -26,6 +26,7 @@ describe('public booking calendar integration', () => {
     failed = false;
     fetchMock.mockReset().mockImplementation(async (url: string) => {
       if (url === '/api/booking-mode') return { ok: true, json: async () => ({ testMode: false }) };
+      if (url === '/api/bookings') return { ok: true, status: 201, json: async () => ({ approvalStatus: 'awaiting_approval', emailAccepted: true, delivery: { participant: true, mentor: true } }) };
       const month = new URL(url, 'https://agenda.test').searchParams.get('month');
       if (!month) throw new Error('Unexpected daily availability request.');
       if (failed) return { ok: false, status: 503, headers: new Headers() };
@@ -50,6 +51,32 @@ describe('public booking calendar integration', () => {
     expect(fetchMock.mock.calls.filter(([url]) => url.startsWith('/api/availability')).map(([url]) => url)).toEqual([
       '/api/availability?month=2027-02', '/api/availability?month=2027-03',
     ]);
+  });
+
+  it('sends a pending request and shows no confirmed status or Meet link before mentor approval', async () => {
+    const view = render(createElement(BookingApp));
+    await tick();
+    fireEvent.click(view.getByRole('button', { name: /^15 de fevereiro/ }));
+    fireEvent.click(view.getByRole('button', { name: '09:00' }));
+    fireEvent.click(view.getByRole('button', { name: 'Continuar' }));
+    fireEvent.click(view.getByRole('button', { name: /Da ideia ao negócio/ }));
+    fireEvent.click(view.getByRole('button', { name: /Branding e posicionamento/ }));
+    fireEvent.click(view.getByRole('button', { name: 'Continuar' }));
+    fireEvent.change(view.getByLabelText('Nome completo Obrigatório'), { target: { value: 'Ana Maria Souza' } });
+    fireEvent.change(view.getByLabelText('Nome da startup Obrigatório'), { target: { value: 'Startup Teste' } });
+    fireEvent.change(view.getByLabelText('E-mail Obrigatório'), { target: { value: 'ana@example.com' } });
+    fireEvent.change(view.getByLabelText(/WhatsApp/), { target: { value: '+55 (85) 99999-9999' } });
+    fireEvent.click(view.getByRole('checkbox'));
+    fireEvent.click(view.getByRole('button', { name: 'Enviar solicitação' }));
+    await tick();
+    expect(view.getByRole('heading', { name: 'Solicitação enviada com sucesso!' })).toBeTruthy();
+    expect(view.getByText(/está aguardando aprovação/)).toBeTruthy();
+    expect(view.getByText(/Resend aceitou o e-mail de recebimento para envio/)).toBeTruthy();
+    expect(view.getByText(/15 de fevereiro/)).toBeTruthy();
+    expect(view.getByText(/09:00/)).toBeTruthy();
+    expect(view.queryByRole('link', { name: /Google Meet/ })).toBeNull();
+    const requestCall = fetchMock.mock.calls.find(([url]) => url === '/api/bookings');
+    expect(requestCall?.[1]?.body).toContain('"whatsapp":"+5585999999999"');
   });
 
   it('removes an exhausted day automatically and clears the indicator after a failed refresh', async () => {

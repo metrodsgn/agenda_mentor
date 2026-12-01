@@ -99,7 +99,7 @@ describe('Google Calendar OAuth in demo mode', () => {
 
     const bookingResponse = await createBooking(new NextRequest('https://agenda.test/api/bookings', { method: 'POST', body: '{}' }));
     expect(bookingResponse.status).toBe(503);
-    expect(await bookingResponse.json()).toMatchObject({ error: 'Demonstração ativa: reservas reais estão desabilitadas.' });
+    expect(await bookingResponse.json()).toMatchObject({ error: 'Demonstração ativa: solicitações reais estão desabilitadas.' });
   });
 
   it('denies status, start and callback requests without an admin session', async () => {

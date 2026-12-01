@@ -10,7 +10,7 @@ import { DELETE, PATCH } from './route';
 const id = '123e4567-e89b-42d3-a456-426614174000';
 const original = {
   id, google_event_id: 'event-id', start_at: '2027-02-01T12:00:00.000Z', end_at: '2027-02-01T13:00:00.000Z',
-  status: 'confirmed', full_name: 'Pessoa Teste', startup_name: 'Startup Teste', email: 'person@example.test',
+  status: 'confirmed', approval_status: 'approved', idempotency_key: '123e4567-e89b-42d3-a456-426614174001', full_name: 'Pessoa Teste', startup_name: 'Startup Teste', email: 'person@example.test',
   format: 'online', meet_url: 'https://meet.google.com/old-room-url',
 };
 const newStart = '2027-02-01T14:00:00.000Z';
@@ -87,7 +87,7 @@ describe('administrative booking notifications', () => {
   it('notifies both recipients with old/new times and the updated Meet link after rescheduling', async () => {
     const response = await PATCH(request('PATCH'));
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ ok: true, emailSent: true, meetUrl: newLink });
+    expect(await response.json()).toMatchObject({ ok: true, emailAccepted: true, meetUrl: newLink });
     expect(calendar.events.patch).toHaveBeenCalledWith(expect.objectContaining({ sendUpdates: 'all', conferenceDataVersion: 1 }), expect.any(Object));
     expect(store.state).toMatchObject({ start_at: newStart, end_at: newEnd, meet_url: newLink });
     expect(mocks.send).toHaveBeenCalledTimes(2);
@@ -102,7 +102,7 @@ describe('administrative booking notifications', () => {
 
   it('notifies Calendar guests and both recipients after cancellation without offering an obsolete Meet link', async () => {
     const response = await DELETE(request('DELETE'));
-    expect(await response.json()).toMatchObject({ ok: true, emailSent: true });
+    expect(await response.json()).toMatchObject({ ok: true, emailAccepted: true });
     expect(store.state.status).toBe('cancelled');
     expect(calendar.events.delete).toHaveBeenCalledWith(expect.objectContaining({ sendUpdates: 'all' }), expect.any(Object));
     expect(mocks.send).toHaveBeenCalledTimes(2);
@@ -115,7 +115,7 @@ describe('administrative booking notifications', () => {
     const response = await (method === 'PATCH' ? PATCH(request(method)) : DELETE(request(method)));
     expect(response.status).toBe(200);
     const result = await response.json();
-    expect(result).toMatchObject({ ok: true, emailSent: false });
+    expect(result).toMatchObject({ ok: true, emailAccepted: false });
     expect(result.warning).toBeTruthy();
     expect(JSON.stringify(result)).not.toContain('private provider details');
     expect(store.state.status).toBe(method === 'DELETE' ? 'cancelled' : 'confirmed');
@@ -127,7 +127,7 @@ describe('administrative booking notifications', () => {
   it('reports partial delivery while still attempting both addresses', async () => {
     mocks.send.mockResolvedValueOnce({ error: { message: 'provider failure' } }).mockResolvedValueOnce({ error: null });
     const result = await (await DELETE(request('DELETE'))).json();
-    expect(result).toMatchObject({ ok: true, emailSent: false, delivery: { participant: false, mentor: true } });
+    expect(result).toMatchObject({ ok: true, emailAccepted: false, delivery: { participant: false, mentor: true } });
     expect(store.state.status).toBe('cancelled');
     expect(mocks.send).toHaveBeenCalledTimes(2);
   });
