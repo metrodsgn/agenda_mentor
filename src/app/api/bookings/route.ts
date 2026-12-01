@@ -8,6 +8,7 @@ import { AXES, TZ } from '@/lib/constants';
 import { isAllowedSlot, isValidClockTime, isValidIsoDate } from '@/lib/schedule';
 import { checkRequestRateLimit, rateLimitResponse } from '@/lib/rate-limit';
 import { readJsonBody } from '@/lib/request-body';
+import { bookingEventId, isMissingCalendarEvent, PENDING_BOOKING_TTL_MS, reconcileAbandonedBookings } from '@/lib/booking-recovery';
 
 const schema = z.object({
   idempotencyKey: z.string().uuid(), date: z.string().refine(isValidIsoDate), time: z.string().refine(isValidClockTime),
@@ -51,7 +52,22 @@ export async function POST(request: NextRequest) {
     if (prior.request_fingerprint !== fingerprint) return jsonError('Chave de solicitação já utilizada.', 409);
     if (prior.status === 'confirmed') return NextResponse.json({ id: prior.id, meetUrl: prior.meet_url || null, emailSent: Boolean(prior.email_sent) }, { status: 200 });
     if (prior.status === 'cancelled') return jsonError('A solicitação já foi cancelada.', 409);
-    if (Date.now() - new Date(prior.created_at).getTime() < 120_000) return NextResponse.json({ pending: true }, { status: 202, headers: { 'Retry-After': '3' } });
+    if (Date.now() - new Date(prior.created_at).getTime() < PENDING_BOOKING_TTL_MS) return NextResponse.json({ pending: true }, { status: 202, headers: { 'Retry-After': '3' } });
+  }
+
+  let calendar;
+  try {
+    calendar = await getCalendarClient();
+    if (!await reconcileAbandonedBookings(db, calendar)) return jsonError('A agenda está temporariamente indisponível.', 503);
+  } catch { return jsonError('A agenda está temporariamente indisponível.', 503); }
+  if (prior) {
+    // Confirmation may win the row lock while expiration is attempting to claim it.
+    const { data: recovered, error } = await db.from('bookings').select('status,meet_url,email_sent').eq('id', prior.id).maybeSingle();
+    if (error || !recovered) return jsonError('Não foi possível verificar a solicitação.', 503);
+    if (recovered.status === 'confirmed') return NextResponse.json({ id: prior.id, meetUrl: recovered.meet_url || null, emailSent: Boolean(recovered.email_sent) });
+    if (recovered.status === 'pending') return NextResponse.json({ pending: true }, { status: 202, headers: { 'Retry-After': '3' } });
+    // Expired keys are tombstones, never reused; a new attempt needs a new key.
+    return jsonError('A solicitação expirou. Consulte os horários e inicie uma nova reserva.', 409);
   }
 
   const { data: settings, error: settingsError } = await db.from('mentor_settings').select('availability,availability_overrides,blocked_dates,session_buffer_minutes').limit(1).single();
@@ -59,50 +75,40 @@ export async function POST(request: NextRequest) {
   const bufferMinutes = settings.session_buffer_minutes ?? 0;
   if (settings.blocked_dates?.includes(input.date) || !isAllowedSlot(input.date, input.time, settings.availability, bufferMinutes, settings.availability_overrides || {})) return jsonError('Esse horário está fora da disponibilidade configurada.', 409);
 
-  const { data: existing, error: existingError } = await db.from('bookings').select('id').eq('status', 'confirmed').lt('start_at', end.toISOString()).gt('end_at', start.toISOString()).limit(1);
+  const { data: existing, error: existingError } = await db.from('bookings').select('id').in('status', ['pending', 'confirmed']).lt('start_at', end.toISOString()).gt('end_at', start.toISOString()).limit(1);
   if (existingError) return jsonError('Não foi possível confirmar a disponibilidade.', 503);
-  if (existing?.length && !prior) return jsonError('Este horário não está mais disponível.', 409);
+  if (existing?.length) return jsonError('Este horário não está mais disponível.', 409);
 
-  let calendar;
-  try { calendar = await getCalendarClient(); }
-  catch { return jsonError('A agenda está temporariamente indisponível.', 503); }
-  // A retry of an existing pending idempotency key may already own its deterministic event.
-  // FreeBusy cannot identify that event, so only new requests need this preflight check.
-  if (!prior) {
-    let freebusy;
-    try {
-      freebusy = await calendar.freebusy.query({ requestBody: { timeMin: start.toISOString(), timeMax: end.toISOString(), timeZone: TZ, items: [{ id: calendarId() }] } });
-    } catch { return jsonError('A agenda está temporariamente indisponível.', 503); }
-    const calendarAvailability = freebusy.data.calendars?.[calendarId()];
-    if (!calendarAvailability || calendarAvailability.errors?.length || !Array.isArray(calendarAvailability.busy)) return jsonError('A agenda está temporariamente indisponível.', 503);
-    if (calendarAvailability.busy.length) return jsonError('Este horário não está mais disponível.', 409);
+  let freebusy;
+  try {
+    freebusy = await calendar.freebusy.query({ requestBody: { timeMin: start.toISOString(), timeMax: end.toISOString(), timeZone: TZ, items: [{ id: calendarId() }] } }, { timeout: 20_000, retry: false });
+  } catch { return jsonError('A agenda está temporariamente indisponível.', 503); }
+  const calendarAvailability = freebusy.data.calendars?.[calendarId()];
+  if (!calendarAvailability || calendarAvailability.errors?.length || !Array.isArray(calendarAvailability.busy)) return jsonError('A agenda está temporariamente indisponível.', 503);
+  if (calendarAvailability.busy.length) return jsonError('Este horário não está mais disponível.', 409);
+
+  const { data: booking, error: insertError } = await db.from('bookings').insert({ start_at: start.toISOString(), end_at: end.toISOString(), full_name: input.fullName, startup_name: input.startup, email: input.email, whatsapp: input.whatsapp, format: input.format, priority_1: input.priority1, priority_2: input.priority2, challenge: input.challenge, consent_at: new Date().toISOString(), consent_version: '1.0', idempotency_key: input.idempotencyKey, request_fingerprint: fingerprint, status: 'pending' }).select('id').single();
+  if (insertError || !booking) {
+    if (insertError?.code === '23P01') return jsonError('Este horário foi reservado por outra pessoa.', 409);
+    if (insertError?.code === '23505') return jsonError('Esta solicitação já está sendo processada.', 409);
+    return jsonError('Não foi possível iniciar a reserva.', 503);
   }
+  const bookingId = booking.id;
 
-  let bookingId = prior?.id as string | undefined;
-  if (!bookingId) {
-    const { data: booking, error: insertError } = await db.from('bookings').insert({ start_at: start.toISOString(), end_at: end.toISOString(), full_name: input.fullName, startup_name: input.startup, email: input.email, whatsapp: input.whatsapp, format: input.format, priority_1: input.priority1, priority_2: input.priority2, challenge: input.challenge, consent_at: new Date().toISOString(), consent_version: '1.0', idempotency_key: input.idempotencyKey, request_fingerprint: fingerprint, status: 'pending' }).select('id').single();
-    if (insertError || !booking) {
-      if (insertError?.code === '23505') return jsonError('Esta solicitação já está sendo processada.', 409);
-      return jsonError('Não foi possível iniciar a reserva.', 503);
-    }
-    bookingId = booking.id;
-  }
-
-  const eventId = input.idempotencyKey.replaceAll('-', '').toLowerCase();
+  const eventId = bookingEventId(input.idempotencyKey);
   const axis1 = AXES.find(a => a.id === input.priority1)!.title;
   const axis2 = AXES.find(a => a.id === input.priority2)!.title;
   let eventData: calendar_v3.Schema$Event | null = null;
   try {
-    try { eventData = (await calendar.events.get({ calendarId: calendarId(), eventId })).data; }
+    try { eventData = (await calendar.events.get({ calendarId: calendarId(), eventId }, { timeout: 20_000, retry: false })).data; }
     catch (error) {
-      const status = (error as { code?: number; response?: { status?: number } }).response?.status ?? (error as { code?: number }).code;
-      if (status !== 404) throw error;
+      if (!isMissingCalendarEvent(error)) throw error;
     }
     if (!eventData) {
       try {
-        eventData = (await calendar.events.insert({ calendarId: calendarId(), conferenceDataVersion: input.format === 'online' ? 1 : 0, requestBody: { id: eventId, summary: `Mentoria Metro — ${input.startup}`, description: [`Responsável: ${input.fullName}`, `Startup: ${input.startup}`, `E-mail: ${input.email}`, `WhatsApp: ${input.whatsapp}`, `Eixo de prioridade 1: ${axis1}`, `Eixo de prioridade 2: ${axis2}`, `Desafio: ${input.challenge || 'Não informado'}`, `Formato: ${input.format}`].join('\n'), start: { dateTime: start.toISOString(), timeZone: TZ }, end: { dateTime: end.toISOString(), timeZone: TZ }, attendees: [{ email: input.email }], ...(input.format === 'online' ? { conferenceData: { createRequest: { requestId: input.idempotencyKey } } } : {}) } })).data;
+        eventData = (await calendar.events.insert({ calendarId: calendarId(), conferenceDataVersion: input.format === 'online' ? 1 : 0, requestBody: { id: eventId, summary: `Mentoria Metro — ${input.startup}`, description: [`Responsável: ${input.fullName}`, `Startup: ${input.startup}`, `E-mail: ${input.email}`, `WhatsApp: ${input.whatsapp}`, `Eixo de prioridade 1: ${axis1}`, `Eixo de prioridade 2: ${axis2}`, `Desafio: ${input.challenge || 'Não informado'}`, `Formato: ${input.format}`].join('\n'), start: { dateTime: start.toISOString(), timeZone: TZ }, end: { dateTime: end.toISOString(), timeZone: TZ }, attendees: [{ email: input.email }], ...(input.format === 'online' ? { conferenceData: { createRequest: { requestId: input.idempotencyKey } } } : {}) } }, { timeout: 20_000, retry: false })).data;
       } catch {
-        eventData = (await calendar.events.get({ calendarId: calendarId(), eventId })).data;
+        eventData = (await calendar.events.get({ calendarId: calendarId(), eventId }, { timeout: 20_000, retry: false })).data;
       }
     }
   } catch (error) {
@@ -115,10 +121,12 @@ export async function POST(request: NextRequest) {
   if (confirmError || !confirmed) {
     const { data: state } = await db.from('bookings').select('status,meet_url,email_sent').eq('id', bookingId).maybeSingle();
     if (state?.status === 'confirmed') return NextResponse.json({ id: bookingId, meetUrl: state.meet_url || null, emailSent: Boolean(state.email_sent) }, { status: 200 });
-    if (confirmError?.code === '23P01') {
-      try { await calendar.events.delete({ calendarId: calendarId(), eventId }); } catch { /* A deterministic event ID permits later reconciliation. */ }
-      await db.from('bookings').delete().eq('id', bookingId).eq('status', 'pending');
-      return jsonError('Este horário foi reservado por outra pessoa.', 409);
+    if (state?.status === 'cancelled' || confirmError?.code === '23P01') {
+      // Retain the row and cleanup marker until any late provider writes can be reconciled.
+      await db.from('bookings').update({ status: 'cancelled', pending_cleanup_required: true }).eq('id', bookingId).eq('status', 'pending');
+      try { await calendar.events.delete({ calendarId: calendarId(), eventId }, { timeout: 20_000, retry: false }); }
+      catch { /* The persistent tombstone retries cleanup on subsequent requests. */ }
+      return jsonError('A solicitação expirou ou o horário já foi reservado. Inicie uma nova reserva.', 409);
     }
     console.error('Booking confirmation failed', confirmError?.code || 'unknown');
     return jsonError('A reserva está sendo finalizada. Tente novamente com a mesma solicitação.', 503);

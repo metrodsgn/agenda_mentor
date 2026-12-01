@@ -25,12 +25,29 @@ describe('public availability route', () => {
   it('returns unavailable when FreeBusy fails instead of returning open slots', async () => {
     vi.stubEnv('BOOKING_MODE', 'production');
     const weekday = String(new Date('2027-02-01T12:00:00-03:00').getDay());
-    mocks.getSupabase.mockReturnValue({ from: (table: string) => table === 'mentor_settings'
+    mocks.getSupabase.mockReturnValue({ rpc: vi.fn().mockResolvedValue({ data: [], error: null }), from: (table: string) => table === 'mentor_settings'
       ? { select: () => ({ limit: () => ({ single: async () => ({ data: { availability: { [weekday]: ['09:00-12:00'] }, availability_overrides: {}, blocked_dates: [], session_buffer_minutes: 0 }, error: null }) }) }) }
       : { select: () => ({ eq: () => ({ gte: () => ({ lt: async () => ({ data: [], error: null }) }) }) }) } });
     mocks.getCalendarClient.mockResolvedValue({ freebusy: { query: vi.fn().mockRejectedValue(new Error('provider error')) } });
     const response = await GET(new NextRequest('https://agenda.test/api/availability?date=2027-02-01', { headers: { 'x-forwarded-for': '198.51.100.95' } }));
     expect(response.status).toBe(503);
     expect(await response.json()).toEqual({ error: 'Availability temporarily unavailable.' });
+  });
+
+  it('hides slots held by pending reservations even before Calendar has an event', async () => {
+    vi.stubEnv('BOOKING_MODE', 'production');
+    vi.stubEnv('GOOGLE_CALENDAR_ID', 'primary');
+    const statuses = vi.fn(() => ({ lt: () => ({ gt: async () => ({ data: [{ start_at: '2027-02-01T12:00:00Z', end_at: '2027-02-01T13:00:00Z' }], error: null }) }) }));
+    mocks.getSupabase.mockReturnValue({
+      rpc: vi.fn().mockResolvedValue({ data: [], error: null }),
+      from: (table: string) => table === 'mentor_settings'
+        ? { select: () => ({ limit: () => ({ single: async () => ({ data: { availability: { '1': ['09:00-11:00'] }, session_buffer_minutes: 0 }, error: null }) }) }) }
+        : { select: () => ({ in: statuses }) },
+    });
+    mocks.getCalendarClient.mockResolvedValue({ freebusy: { query: vi.fn().mockResolvedValue({ data: { calendars: { primary: { busy: [] } } } }) } });
+    const response = await GET(new NextRequest('https://agenda.test/api/availability?date=2027-02-01', { headers: { 'x-forwarded-for': '198.51.100.96' } }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ mode: 'production', slots: ['10:00'] });
+    expect(statuses).toHaveBeenCalledWith('status', ['pending', 'confirmed']);
   });
 });
