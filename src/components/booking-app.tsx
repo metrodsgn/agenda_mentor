@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import Link from 'next/link';
 import { FlowButton } from '@/components/ui/flow-button';
 import Script from 'next/script';
-import { usePathname } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import { AXES, DURATION_MINUTES, MENTOR } from '@/lib/constants';
 import { type Booking, type BookingInput, validateBooking } from '@/lib/booking';
 
@@ -32,6 +32,7 @@ function Icon({ name }: { name: string }) {
 }
 
 export default function BookingApp() {
+  const router = useRouter();
   const isAdmin = usePathname().startsWith('/admin');
   const [step, setStep] = useState(1);
   const [month, setMonth] = useState(() => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1); });
@@ -88,6 +89,12 @@ export default function BookingApp() {
   const [rescheduleError, setRescheduleError] = useState('');
   const [googleConnection, setGoogleConnection] = useState<{ configured: boolean; connected: boolean; error?: string; email?: string | null } | null>(null);
   const demoMode = process.env.NEXT_PUBLIC_BOOKING_MODE !== 'production';
+  const [testMode, setTestMode] = useState(false);
+  const [testAuthorizationPending, setTestAuthorizationPending] = useState(false);
+  const [testAuthorizationError, setTestAuthorizationError] = useState('');
+  const environmentNotice = testMode
+    ? (demoMode ? 'Ambiente de testes · demonstração · nenhuma reserva será enviada' : 'Ambiente de testes · reservas reais restritas · autorize o teste no painel')
+    : (demoMode ? 'Demonstração · horários fictícios · nenhuma reserva será enviada' : 'Agendamento online · America/Fortaleza');
   const settingsReady = demoMode || settingsLoaded;
   const settingsLoading = isAdmin && adminAuth === true && !demoMode && !settingsLoaded;
   const bookingsLoading = isAdmin && adminAuth === true && !demoMode && !bookingsLoaded;
@@ -117,6 +124,13 @@ export default function BookingApp() {
   const [now, setNow] = useState(0);
 
   useEffect(() => { const timer=window.setTimeout(()=>setNow(Date.now()),0); return ()=>window.clearTimeout(timer); },[]);
+  useEffect(() => {
+    let active = true;
+    fetch('/api/booking-mode', { cache: 'no-store' }).then(r => r.json()).then(data => {
+      if (active) setTestMode(data.testMode === true);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
   useEffect(() => { if (isAdmin) fetch('/api/admin/session').then(r=>r.json()).then(d=>setAdminAuth(Boolean(d.authenticated))).catch(()=>setAdminAuth(false)); }, [isAdmin]);
   useEffect(() => {
     if (!isAdmin || !adminAuth || demoMode) return;
@@ -272,20 +286,36 @@ export default function BookingApp() {
   const changeBlockedDates=(dates:string[])=>{setSettingsMessage('');setBlockedDates(dates);if(demoMode)saveDemoSettings({availability:effectiveAvailability,availabilityOverrides:effectiveAvailabilityOverrides,buffer:effectiveBuffer,blockedDates:dates});};
   const login = async (event: React.FormEvent<HTMLFormElement>) => { event.preventDefault(); setAdminError('');setAdminLoginPending(true);try{const response = await fetch('/api/admin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:adminPassword})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Não foi possível entrar.');setAdminAuth(true);setAdminPassword('');}catch(e){setAdminError(e instanceof Error?e.message:'Não foi possível entrar.');}finally{setAdminLoginPending(false);} };
   const connectGoogle = () => { const link=document.createElement('a'); link.href='/api/google/start'; document.body.appendChild(link); link.click(); link.remove(); };
+  const authorizeBookingTest = async () => {
+    setTestAuthorizationPending(true);
+    setTestAuthorizationError('');
+    try {
+      const response = await fetch('/api/admin/booking-test', { method: 'POST' });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Não foi possível autorizar o teste.');
+      router.push('/');
+    } catch (error) {
+      setTestAuthorizationError(error instanceof Error ? error.message : 'Não foi possível autorizar o teste.');
+    } finally {
+      setTestAuthorizationPending(false);
+    }
+  };
 
   if (isAdmin && adminAuth === null) return <main className="min-h-screen"><div className="admin-loading session-loading" role="status">Verificando acesso ao painel…</div></main>;
   if (isAdmin && !adminAuth) return <main className="min-h-screen"><header className="topbar"><Link className="wordmark" href="/">METRO <span>MENTORIA</span></Link></header><div className="demo-banner"><span className="demo-dot"/> Área administrativa protegida</div><section className="login-wrap"><Link href="/" className="back-link"><Icon name="back"/> Voltar ao agendamento</Link><p className="overline">ACESSO DO MENTOR</p><h1>Entre para gerenciar.</h1><p className="intro">A área administrativa é restrita a Humberto.</p><form onSubmit={login} className="login-form"><label className="field-label">Senha de administração<input autoComplete="current-password" type="password" value={adminPassword} onChange={e=>setAdminPassword(e.target.value)} required/></label>{adminError&&<p className="form-error" role="alert">{adminError}</p>}<FlowButton variant="brand" type="submit" text={adminLoginPending?'Entrando…':'Entrar'} disabled={adminLoginPending} /></form></section></main>;
   return <main className="min-h-screen">
-    {!isAdmin && <div className="demo-banner booking-demo-banner"><span className="demo-dot" />{demoMode ? 'Demonstração · horários fictícios · nenhuma reserva será enviada' : 'Agendamento online · America/Fortaleza'}</div>}
-    {isAdmin && <><header className="topbar"><Link className="wordmark" href="/">METRO <span>MENTORIA</span></Link><nav><Link href="/">Ver agendamento <Icon name="arrow" /></Link></nav></header><div className="demo-banner"><span className="demo-dot" />{demoMode ? 'Demonstração · horários fictícios · nenhuma reserva será enviada' : 'Agendamento online · America/Fortaleza'}</div></>}
+    {!isAdmin && <div className="demo-banner booking-demo-banner"><span className="demo-dot" />{environmentNotice}</div>}
+    {isAdmin && <><header className="topbar"><Link className="wordmark" href="/">METRO <span>MENTORIA</span></Link><nav><Link href="/">Ver agendamento <Icon name="arrow" /></Link></nav></header><div className="demo-banner"><span className="demo-dot" />{environmentNotice}</div></>}
     {isAdmin ? <section className="admin-wrap">
       <div className="admin-heading">
         <div><p className="overline">PAINEL DO MENTOR</p><h1>Agendamentos</h1><p className="intro">Gerencie as sessões da mentoria.</p></div>
         <div className="admin-actions">
           <div className="google-connection"><FlowButton variant="outline" text={googleConnection?.connected ? 'Google Agenda conectado' : 'Conectar Google Agenda'} disabled={!googleConnection?.configured || googleConnection.connected} title={!googleConnection?.configured ? 'Configure a integração do Google Calendar no servidor.' : undefined} onClick={connectGoogle} /><span role="status">{googleConnection?.error|| (googleConnection?.connected?`Eventos sincronizados${googleConnection.email?` com ${googleConnection.email}`:''}.`:googleConnection?.configured?'Conecte a conta que receberá os eventos.':'Configure a integração do Google Calendar no servidor.')}</span></div>
           <FlowButton variant="outline" text="Sair" onClick={async()=>{try{await fetch('/api/admin/logout',{method:'POST'});}finally{setAdminAuth(false);}}} />
+          {testMode && !demoMode && <FlowButton variant="outline" text={testAuthorizationPending ? 'Autorizando…' : 'Autorizar teste por 15 min'} disabled={testAuthorizationPending} onClick={authorizeBookingTest} />}
         </div>
       </div>
+      {testAuthorizationError && <p className="form-error" role="alert">{testAuthorizationError}</p>}
       <div className={`admin-state ${demoMode?'is-demo':'is-live'}`} role="status"><span className="status-dot" />{demoMode?'Demonstração: reservas e configurações ficam salvas somente neste navegador.':'Produção · agenda em America/Fortaleza'}</div>
       <div className="admin-toolbar"><h2>{visibleBookings.length} {bookingView==='past'?'sessões passadas':bookingView==='all'?'sessões encontradas':'próximas sessões'}</h2></div>
       <div className="booking-filters">

@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { createHash } from 'node:crypto';
+import { COOKIE, issueAdminSession } from '@/lib/admin-auth';
+import { BOOKING_TEST_COOKIE, issueBookingTestAuthorization } from '@/lib/booking-test';
 
 const mocks = vi.hoisted(() => ({ getCalendarClient: vi.fn(), getSupabase: vi.fn(), sendEmail: vi.fn() }));
 vi.mock('@/lib/integrations', () => ({ getCalendarClient: mocks.getCalendarClient, getSupabase: mocks.getSupabase }));
@@ -66,6 +68,7 @@ function createDatabase(options: { existing?: Record<string, unknown>; expiredDu
 describe('booking consistency protections', () => {
   beforeEach(() => {
     vi.stubEnv('BOOKING_MODE', 'production');
+    vi.stubEnv('BOOKING_TEST_EMAIL', '');
     vi.stubEnv('RESEND_FROM', 'noreply@example.test');
     vi.stubEnv('RESEND_API_KEY', 'test-key');
     vi.stubEnv('GOOGLE_CALENDAR_ID', 'primary');
@@ -102,6 +105,32 @@ describe('booking consistency protections', () => {
     expect(await response.json()).toMatchObject({ id: 'booking-test-id', emailSent: false });
     expect(insert).toHaveBeenCalledOnce();
     expect(update).toHaveBeenCalledWith(expect.objectContaining({ status: 'confirmed' }));
+  });
+
+  it('uses Supabase, Calendar, Meet and Resend for an explicitly authorized test booking', async () => {
+    vi.stubEnv('BOOKING_TEST_EMAIL', ` ${input.email.toUpperCase()} `);
+    vi.stubEnv('ADMIN_SESSION_SECRET', 'a-test-session-secret-at-least-32-characters');
+    vi.stubEnv('APP_URL', 'https://agenda.test');
+    const adminCookie = `${COOKIE}=${issueAdminSession()}`;
+    const grant = issueBookingTestAuthorization(new NextRequest('https://agenda.test', { headers: { cookie: adminCookie } }));
+    const { db, insert, update } = createDatabase();
+    mocks.getSupabase.mockReturnValue(db);
+    const insertEvent = vi.fn().mockResolvedValue({ data: { id: input.idempotencyKey.replaceAll('-', ''), hangoutLink: 'https://meet.example.test/room' } });
+    mocks.getCalendarClient.mockResolvedValue({
+      freebusy: { query: vi.fn().mockResolvedValue({ data: { calendars: { primary: { busy: [] } } } }) },
+      events: { get: vi.fn().mockRejectedValue({ code: 404 }), insert: insertEvent },
+    });
+    mocks.sendEmail.mockResolvedValue({ error: null });
+    const response = await POST(new NextRequest('http://127.0.0.1:3100/api/bookings', {
+      method: 'POST', headers: { origin: 'https://agenda.test', cookie: `${adminCookie}; ${BOOKING_TEST_COOKIE}=${grant}`, 'x-forwarded-for': '198.51.100.149', 'content-type': 'application/json' },
+      body: JSON.stringify({ ...input, date: validFutureDate() }),
+    }));
+    expect(response.status).toBe(201);
+    expect(await response.json()).toMatchObject({ emailSent: true, meetUrl: 'https://meet.example.test/room' });
+    expect(insert).toHaveBeenCalledWith(expect.objectContaining({ email: input.email, status: 'pending' }));
+    expect(insertEvent).toHaveBeenCalledWith(expect.objectContaining({ conferenceDataVersion: 1, requestBody: expect.objectContaining({ conferenceData: expect.any(Object) }) }), expect.any(Object));
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ status: 'confirmed' }));
+    expect(mocks.sendEmail).toHaveBeenCalledOnce();
   });
 
   it('replays a confirmed matching idempotency key without creating a second booking', async () => {

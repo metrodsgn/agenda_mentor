@@ -8,6 +8,8 @@ import { AXES, TZ } from '@/lib/constants';
 import { isAllowedSlot, isValidClockTime, isValidIsoDate } from '@/lib/schedule';
 import { checkRequestRateLimit, rateLimitResponse } from '@/lib/rate-limit';
 import { readJsonBody } from '@/lib/request-body';
+import { hasSameOrigin } from '@/lib/admin-auth';
+import { getBookingTestConfig, hasBookingTestAuthorization } from '@/lib/booking-test';
 import { bookingEventId, isMissingCalendarEvent, PENDING_BOOKING_TTL_MS, reconcileAbandonedBookings } from '@/lib/booking-recovery';
 
 const schema = z.object({
@@ -24,11 +26,17 @@ export async function POST(request: NextRequest) {
   const limited = rateLimitResponse(checkRequestRateLimit(request, 'booking', 5, 10 * 60 * 1000));
   if (limited) return limited;
   if (process.env.BOOKING_MODE !== 'production') return jsonError('Demonstração ativa: reservas reais estão desabilitadas.', 503);
+  const testConfig = getBookingTestConfig();
+  if (testConfig.enabled) {
+    if (!testConfig.email) return jsonError('A configuração do teste está inválida.', 503);
+    if (!hasSameOrigin(request) || !hasBookingTestAuthorization(request)) return jsonError('Autorize o teste no painel administrativo antes de agendar.', 403);
+  }
   const bodyResult = await readJsonBody(request, 8192);
   if (!bodyResult.ok) return jsonError(bodyResult.reason === 'too-large' ? 'Requisição muito grande.' : 'Confira os dados informados.', bodyResult.reason === 'too-large' ? 413 : 400);
   const parsed = schema.safeParse(bodyResult.value);
   if (!parsed.success) return jsonError('Confira os dados informados.', 400);
   const input = parsed.data;
+  if (testConfig.enabled && input.email.trim().toLowerCase() !== testConfig.email) return jsonError('Este e-mail não está autorizado para reservas de teste.', 403);
   if (input.priority1 === input.priority2) return jsonError('Selecione eixos diferentes.', 400);
 
   if (process.env.TURNSTILE_SECRET_KEY) {
