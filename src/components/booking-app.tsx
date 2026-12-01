@@ -6,6 +6,10 @@ import { FlowButton } from '@/components/ui/flow-button';
 import Script from 'next/script';
 import { usePathname, useRouter } from 'next/navigation';
 import { AXES, DURATION_MINUTES, MENTOR } from '@/lib/constants';
+import { BookingCalendar } from '@/components/booking-calendar';
+import { datesInMonth, fortalezaMonth, type AvailableDays } from '@/lib/calendar-month';
+import { isValidClockTime } from '@/lib/schedule';
+import { useMonthlyAvailability } from '@/lib/use-monthly-availability';
 import { type Booking, type BookingInput, validateBooking } from '@/lib/booking';
 
 declare global { interface Window { turnstile?: { render:(element:HTMLElement,options:{sitekey:string;callback:(token:string)=>void;'expired-callback'?:()=>void})=>string } } }
@@ -35,10 +39,9 @@ export default function BookingApp() {
   const router = useRouter();
   const isAdmin = usePathname().startsWith('/admin');
   const [step, setStep] = useState(1);
-  const [month, setMonth] = useState(() => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1); });
+  const [month, setMonth] = useState(() => fortalezaMonth(Date.now()));
   const [hoursDate, setHoursDate] = useState('');
   const [date, setDate] = useState('');
-  const [realSlots, setRealSlots] = useState<string[]>([]);
   const [time, setTime] = useState('');
   const [format, setFormat] = useState<'online' | 'presencial'>('online');
   const [priority1, setPriority1] = useState('');
@@ -78,6 +81,7 @@ export default function BookingApp() {
   const [bookingsLoaded, setBookingsLoaded] = useState(false);
   const [bookingsLoadError, setBookingsLoadError] = useState('');
   const [actionPendingId, setActionPendingId] = useState('');
+  const [notificationMessage, setNotificationMessage] = useState('');
   const [bookingQuery, setBookingQuery] = useState('');
   const [bookingView, setBookingView] = useState<'upcoming' | 'all' | 'past'>('upcoming');
   const [rescheduleTarget, setRescheduleTarget] = useState<Booking | null>(null);
@@ -89,6 +93,8 @@ export default function BookingApp() {
   const [rescheduleError, setRescheduleError] = useState('');
   const [googleConnection, setGoogleConnection] = useState<{ configured: boolean; connected: boolean; error?: string; email?: string | null } | null>(null);
   const demoMode = process.env.NEXT_PUBLIC_BOOKING_MODE !== 'production';
+  const monthKey = `${month.getFullYear()}-${String(month.getMonth() + 1).padStart(2, '0')}`;
+  const monthlyAvailability = useMonthlyAvailability(monthKey, !demoMode && !isAdmin && step !== 4);
   const [testMode, setTestMode] = useState(false);
   const [testAuthorizationPending, setTestAuthorizationPending] = useState(false);
   const [testAuthorizationError, setTestAuthorizationError] = useState('');
@@ -123,7 +129,12 @@ export default function BookingApp() {
   });
   const [now, setNow] = useState(0);
 
-  useEffect(() => { const timer=window.setTimeout(()=>setNow(Date.now()),0); return ()=>window.clearTimeout(timer); },[]);
+  useEffect(() => {
+    const update = () => setNow(Date.now());
+    const initial = window.setTimeout(update, 0);
+    const timer = window.setInterval(update, 60_000);
+    return () => { window.clearTimeout(initial); window.clearInterval(timer); };
+  }, []);
   useEffect(() => {
     let active = true;
     fetch('/api/booking-mode', { cache: 'no-store' }).then(r => r.json()).then(data => {
@@ -148,27 +159,43 @@ export default function BookingApp() {
     if(!isAdmin||!adminAuth)return;
     fetch('/api/google/status').then(r=>r.json()).then(d=>setGoogleConnection({configured:Boolean(d.configured),connected:Boolean(d.connected),error:typeof d.error==='string'?d.error:undefined,email:typeof d.email==='string'?d.email:null})).catch(()=>setGoogleConnection({configured:false,connected:false,error:'Não foi possível consultar a conexão com o Google.'}));
   },[isAdmin,adminAuth]);
-  useEffect(() => {
-    if (!date || demoMode) return;
-    fetch(`/api/availability?date=${date}`).then(r=>r.json()).then(d=>setRealSlots(Array.isArray(d.slots)?d.slots:[])).catch(()=>setRealSlots([]));
-  }, [date, demoMode]);
   const renderTurnstile = () => { if(process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY&&turnstileRef.current&&window.turnstile)window.turnstile.render(turnstileRef.current,{sitekey:process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY,callback:setTurnstileToken,'expired-callback':()=>setTurnstileToken('')}); };
   const demoSlotsForDate = useCallback((candidate: string) => {
-    if(!now||effectiveBlockedDates.includes(candidate)) return [];
+    if(!now||!Number.isInteger(effectiveBuffer)||effectiveBuffer<0||effectiveBuffer>180||effectiveBlockedDates.includes(candidate)) return [];
     const weekdayNames=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
     const weekday=String(weekdayNames.indexOf(new Date(`${candidate}T12:00:00-03:00`).toLocaleDateString('en-US',{weekday:'short',timeZone:'America/Fortaleza'})));
     const windows=effectiveAvailabilityOverrides[candidate]??effectiveAvailability[weekday]??[]; const output:string[]=[];
-    for(const window of windows){const [from,to]=window.split('-');if(!from||!to)continue;const [fh,fm]=from.split(':').map(Number);const [th,tm]=to.split(':').map(Number);for(let mins=fh*60+fm;mins+60<=th*60+tm;mins+=60+effectiveBuffer){const slot=`${String(Math.floor(mins/60)).padStart(2,'0')}:${String(mins%60).padStart(2,'0')}`;if(new Date(`${candidate}T${slot}:00-03:00`).getTime()>now)output.push(slot);}}
+    if(!Array.isArray(windows))return output;
+    for(const window of windows){if(typeof window!=='string')continue;const [from,to,extra]=window.split('-');if(extra||!isValidClockTime(from||'')||!isValidClockTime(to||'')||from>=to)continue;const [fh,fm]=from.split(':').map(Number);const [th,tm]=to.split(':').map(Number);for(let mins=fh*60+fm;mins+60<=th*60+tm;mins+=60+effectiveBuffer){const slot=`${String(Math.floor(mins/60)).padStart(2,'0')}:${String(mins%60).padStart(2,'0')}`;if(new Date(`${candidate}T${slot}:00-03:00`).getTime()>now)output.push(slot);}}
     return output;
   },[now,effectiveAvailability,effectiveAvailabilityOverrides,effectiveBuffer,effectiveBlockedDates]);
-  const slots = useMemo(() => date ? (demoMode ? demoSlotsForDate(date).filter(slot => !records.some(b => b.status === 'confirmed' && b.date === date && b.time === slot)) : realSlots) : [], [date, records, demoMode, realSlots, demoSlotsForDate]);
-  const daysInMonth = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate();
-  const firstDay = new Date(month.getFullYear(), month.getMonth(), 1).getDay();
+  const publicDays = useMemo<AvailableDays>(() => {
+    if (!demoMode) return Object.fromEntries(Object.entries(monthlyAvailability.days).map(([day, available]) => [day,
+      available.filter(slot => new Date(`${day}T${slot}:00-03:00`).getTime() > now),
+    ]));
+    return Object.fromEntries((datesInMonth(monthKey) || []).map(day => [day, demoSlotsForDate(day).filter(slot => {
+      const start = new Date(`${day}T${slot}:00-03:00`).getTime();
+      return !records.some(booking => {
+        if (booking.status !== 'confirmed') return false;
+        const bookedStart = new Date(`${booking.date}T${booking.time}:00-03:00`).getTime();
+        return bookedStart < start + 60 * 60_000 && bookedStart + 60 * 60_000 > start;
+      });
+    })]));
+  }, [demoMode, monthlyAvailability.days, now, monthKey, demoSlotsForDate, records]);
+  const slots = publicDays[date] || [];
+  const calendarLoading = !now || (!demoMode && monthlyAvailability.loading);
+  const calendarError = demoMode ? '' : monthlyAvailability.error;
+  const selectedTimeAvailable = !calendarLoading && !calendarError && slots.includes(time);
+  const navigateMonth = (offset: number) => {
+    setMonth(new Date(month.getFullYear(), month.getMonth() + offset, 1));
+    setDate(''); setTime(''); setError('');
+    monthlyAvailability.refresh();
+  };
   const resetBooking = () => {
     setStep(1);
-    setMonth(new Date(new Date().getFullYear(), new Date().getMonth(), 1));
+    setMonth(fortalezaMonth(Date.now()));
     setDate('');
-    setRealSlots([]);
+    monthlyAvailability.refresh();
     setTime('');
     setFormat('online');
     setPriority1('');
@@ -197,17 +224,26 @@ export default function BookingApp() {
     if (!priority1) { setPriority1(axisId); return; }
     setPriority2(axisId);
   };
-  const selectDate = (day: number) => { const candidate = `${month.getFullYear()}-${String(month.getMonth() + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`; if (candidate >= new Date().toLocaleDateString('en-CA', { timeZone: 'America/Fortaleza' })) { setDate(candidate); setTime(''); } };
+  const selectDate = (candidate: string) => {
+    if (!calendarLoading && !calendarError && publicDays[candidate]?.length) {
+      setDate(candidate); setTime(''); setError('');
+    }
+  };
   const submit = async () => {
     setError('');
     if (!privacy) return setError('Para continuar, aceite o aviso de privacidade.');
+    if (!selectedTimeAvailable) { setError('Consulte novamente os horários disponíveis e selecione um horário livre.'); setStep(1); monthlyAvailability.refresh(); return; }
     const input: BookingInput = { date, time, format, priority1, priority2, challenge, fullName, startup, email, whatsapp };
     try {
       if (!demoMode) {
         const response = await fetch('/api/bookings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...input, idempotencyKey: crypto.randomUUID(), privacy: true, turnstileToken }) });
         const result = await response.json();
-        if (!response.ok) throw new Error(result.error || 'Não foi possível concluir agora.');
-        setMeetUrl(typeof result.meetUrl==='string'?result.meetUrl:'');setConfirmationMessage(result.emailSent?'O evento foi criado e a confirmação foi enviada para o seu e-mail.':'O evento foi criado. A confirmação por e-mail será enviada após configurar o serviço de e-mail.'); setStep(4); return;
+        if (!response.ok) {
+          if (response.status === 409) { monthlyAvailability.refresh(); setStep(1); setTime(''); }
+          throw new Error(result.error || 'Não foi possível concluir agora.');
+        }
+        monthlyAvailability.refresh();
+        setMeetUrl(typeof result.meetUrl==='string'?result.meetUrl:'');setConfirmationMessage(result.emailSent?'O evento foi criado e a confirmação foi enviada para o seu e-mail.':'O evento foi criado, mas não foi possível confirmar o envio do e-mail. Consulte a agenda ou entre em contato com o mentor.'); setStep(4); return;
       }
       validateBooking(input, records, demoSlotsForDate(date));
       const booking: Booking = { ...input, id: crypto.randomUUID(), status: 'confirmed', createdAt: new Date().toISOString(), demo: true };
@@ -218,9 +254,9 @@ export default function BookingApp() {
   const cancel = async (id: string) => {
     const booking=records.find(item=>item.id===id);if(!booking)return;
     if(!window.confirm(`Cancelar a mentoria de ${booking.startup} em ${fmtDate(booking.date)} às ${booking.time}?`))return;
-    setActionPendingId(id);setError('');
+    setActionPendingId(id);setError('');setNotificationMessage('');
     try {
-      if (!demoMode) { const response = await fetch('/api/admin/bookings',{method:'DELETE',headers:{'content-type':'application/json'},body:JSON.stringify({id})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Falha ao cancelar.');setBookings(current=>current.map(b=>b.id===id?{...b,status:'cancelled'}:b));return; }
+      if (!demoMode) { const response = await fetch('/api/admin/bookings',{method:'DELETE',headers:{'content-type':'application/json'},body:JSON.stringify({id})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Falha ao cancelar.');setNotificationMessage(typeof data.warning==='string'?data.warning:data.emailSent?'Cancelamento concluído. E-mails enviados ao participante e ao mentor.':'');setBookings(current=>current.map(b=>b.id===id?{...b,status:'cancelled'}:b));return; }
       updateBookings(records.map(b => b.id === id ? { ...b, status: 'cancelled' } : b));
     } catch(e) { setError(e instanceof Error?e.message:'Falha ao cancelar.'); }
     finally { setActionPendingId(''); }
@@ -241,9 +277,9 @@ export default function BookingApp() {
   },[rescheduleTarget,rescheduleDate,demoMode]);
   const reschedule = async () => {
     if(!rescheduleTarget||!rescheduleDate||!rescheduleTime)return;
-    setReschedulePending(true);setRescheduleError('');
+    setReschedulePending(true);setRescheduleError('');setNotificationMessage('');
     try {
-      if(!demoMode){const response=await fetch('/api/admin/bookings',{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({id:rescheduleTarget.id,date:rescheduleDate,time:rescheduleTime})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Falha ao reagendar.');}
+      if(!demoMode){const response=await fetch('/api/admin/bookings',{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({id:rescheduleTarget.id,date:rescheduleDate,time:rescheduleTime})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Falha ao reagendar.');setNotificationMessage(typeof data.warning==='string'?data.warning:data.emailSent?'Reagendamento concluído. E-mails enviados ao participante e ao mentor.':'');}
       updateBookings(records.map(b=>b.id===rescheduleTarget.id?{...b,date:rescheduleDate,time:rescheduleTime}:b));setRescheduleTarget(null);
     } catch(e) { setRescheduleError(e instanceof Error?e.message:'Falha ao reagendar.'); }
     finally { setReschedulePending(false); }
@@ -316,6 +352,7 @@ export default function BookingApp() {
         </div>
       </div>
       {testAuthorizationError && <p className="form-error" role="alert">{testAuthorizationError}</p>}
+      {notificationMessage && <p className="admin-hours-message" role="status">{notificationMessage}</p>}
       <div className={`admin-state ${demoMode?'is-demo':'is-live'}`} role="status"><span className="status-dot" />{demoMode?'Demonstração: reservas e configurações ficam salvas somente neste navegador.':'Produção · agenda em America/Fortaleza'}</div>
       <div className="admin-toolbar"><h2>{visibleBookings.length} {bookingView==='past'?'sessões passadas':bookingView==='all'?'sessões encontradas':'próximas sessões'}</h2></div>
       <div className="booking-filters">
@@ -366,20 +403,14 @@ export default function BookingApp() {
       {step===1 && <div className="step-content">
         <div className="step-title"><h2>Quando podemos conversar?</h2><span className="duration"><span aria-hidden="true">◷</span> 60 min</span></div>
         <div className="schedule-grid">
-          <div className="calendar">
-            <div className="calendar-head"><h3>{month.toLocaleDateString('pt-BR',{month:'long',year:'numeric'})}</h3><div><button aria-label="Mês anterior" onClick={()=>setMonth(new Date(month.getFullYear(),month.getMonth()-1,1))}>‹</button><button aria-label="Próximo mês" onClick={()=>setMonth(new Date(month.getFullYear(),month.getMonth()+1,1))}>›</button></div></div>
-            <div className="calendar-grid">
-              {weekdays.map((d,i)=><span className="weekday" key={`${d}${i}`}>{d}</span>)}
-              {Array.from({length:firstDay},(_,i)=><span key={`blank${i}`} />)}
-              {Array.from({length:daysInMonth},(_,i)=>{const n=i+1;const candidate=`${month.getFullYear()}-${String(month.getMonth()+1).padStart(2,'0')}-${String(n).padStart(2,'0')}`;const enabled=now>0&&candidate>=new Date(now).toLocaleDateString('en-CA',{timeZone:'America/Fortaleza'})&&(demoMode?demoSlotsForDate(candidate).length>0:true);return <button className={`day ${date===candidate?'selected':''}`} disabled={!enabled} key={n} onClick={()=>selectDate(n)}>{n}</button>})}
-            </div>
-            <p className="calendar-timezone muted">Horário de Fortaleza (GMT−3)</p>
-          </div>
+          <BookingCalendar month={month} selectedDate={date} days={publicDays} now={now} loading={calendarLoading} error={calendarError}
+            onMonthChange={navigateMonth} onSelectDate={selectDate} onRetry={monthlyAvailability.refresh} />
           <div className="slots-panel">
             <h3>{date?fmtDate(date):'Selecione uma data'}</h3>
-            {date ? <><p className="availability-label">Horários disponíveis</p>{slots.length ? <div className="slots">{slots.map(slot=><button className={`slot ${time===slot?'selected':''}`} key={slot} onClick={()=>setTime(slot)}>{slot}</button>)}</div> : <p className="muted">Não há horários livres nesta data.</p>}</> : <p className="muted initial-date-hint">Escolha um dia no calendário para ver os horários disponíveis.</p>}
+            {date ? <><p className="availability-label">Horários disponíveis</p>{calendarLoading ? <p className="muted" role="status">Consultando horários…</p> : calendarError ? <p className="muted">A disponibilidade está temporariamente indisponível.</p> : slots.length ? <div className="slots">{slots.map(slot=><button className={`slot ${time===slot?'selected':''}`} key={slot} onClick={()=>setTime(slot)}>{slot}</button>)}</div> : <p className="muted">Não há horários livres nesta data.</p>}</> : <p className="muted initial-date-hint">Escolha um dia no calendário para ver os horários disponíveis.</p>}
             <div className="format-choice"><span>Formato</span><button className={format==='online'?'chosen':''} onClick={()=>setFormat('online')}><span className="radio-mark" aria-hidden="true"/>Online</button><button className={format==='presencial'?'chosen':''} onClick={()=>setFormat('presencial')}><span className="radio-mark" aria-hidden="true"/>Presencial</button></div>
-            <FlowButton variant="brand" className="schedule-continue" text="Continuar" disabled={!date||!time} onClick={()=>setStep(2)} />
+            {error&&<p className="form-error" role="alert">{error}</p>}
+            <FlowButton variant="brand" className="schedule-continue" text="Continuar" disabled={!date||!selectedTimeAvailable} onClick={()=>setStep(2)} />
           </div>
         </div>
       </div>}

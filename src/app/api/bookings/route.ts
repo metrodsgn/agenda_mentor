@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { calendar_v3 } from 'googleapis';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { Resend } from 'resend';
+import { sendBookingEmail } from '@/lib/booking-email';
 import { getCalendarClient, getSupabase } from '@/lib/integrations';
 import { AXES, TZ } from '@/lib/constants';
 import { isAllowedSlot, isValidClockTime, isValidIsoDate } from '@/lib/schedule';
@@ -140,15 +140,15 @@ export async function POST(request: NextRequest) {
     return jsonError('A reserva está sendo finalizada. Tente novamente com a mesma solicitação.', 503);
   }
 
-  let emailSent = false;
-  const from = process.env.RESEND_FROM;
-  const apiKey = process.env.RESEND_API_KEY;
-  if (from && apiKey) {
-    try {
-      const mail = await new Resend(apiKey).emails.send({ from, to: [input.email, process.env.MENTOR_EMAIL].filter((value): value is string => Boolean(value)), subject: 'Sua mentoria está confirmada', text: `Olá ${input.fullName}, sua mentoria com Humberto Mascarenhas está confirmada para ${start.toLocaleString('pt-BR', { timeZone: TZ })}.${eventData.hangoutLink ? ` Acessar Google Meet: ${eventData.hangoutLink}` : ''}` });
-      emailSent = !mail.error;
-    } catch (error) { console.error('Booking email delivery failed', error instanceof Error ? error.name : 'unknown'); }
-    if (emailSent) await db.from('bookings').update({ email_sent: true }).eq('id', bookingId);
+  const delivery = await sendBookingEmail({
+    kind: 'confirmed', bookingId, operationId: input.idempotencyKey,
+    fullName: input.fullName, startup: input.startup, email: input.email,
+    format: input.format, startsAt: start.toISOString(), endsAt: end.toISOString(), meetUrl: eventData.hangoutLink,
+  });
+  const emailSent = delivery.participant;
+  if (emailSent) {
+    try { await db.from('bookings').update({ email_sent: true }).eq('id', bookingId); }
+    catch { /* Email bookkeeping must not invalidate a confirmed booking. */ }
   }
   return NextResponse.json({ id: bookingId, meetUrl: eventData.hangoutLink || null, emailSent }, { status: 201 });
 }

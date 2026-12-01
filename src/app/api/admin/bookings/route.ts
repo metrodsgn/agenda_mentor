@@ -1,8 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { randomUUID } from 'node:crypto';
 import { hasAdminSession, hasSameOrigin } from '@/lib/admin-auth';
 import { getCalendarClient, getSupabase } from '@/lib/integrations';
 import { isAllowedSlot, isValidClockTime, isValidIsoDate } from '@/lib/schedule';
 import { readJsonBody } from '@/lib/request-body';
+import { sendBookingEmail } from '@/lib/booking-email';
+import { isMissingCalendarEvent } from '@/lib/booking-recovery';
+
+const notificationFields = 'google_event_id,start_at,end_at,status,full_name,startup_name,email,format,meet_url';
+const notificationWarning = 'A alteração foi concluída, mas não foi possível enviar todos os e-mails. Confira o serviço de e-mail antes de comunicar o participante por outro canal.';
 
 export async function GET(request: NextRequest) {
   if (!hasAdminSession(request)) return NextResponse.json({ error: 'Unauthorized.' }, { status: 401 });
@@ -21,16 +27,26 @@ export async function DELETE(request: NextRequest) {
   const { id } = bodyResult.value && typeof bodyResult.value === 'object' ? bodyResult.value as Record<string, unknown> : {};
   if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id)) return NextResponse.json({ error: 'Invalid id.' }, { status: 400 });
   const db = getSupabase();
-  const { data, error } = await db.from('bookings').select('google_event_id').eq('id', id).single();
+  const { data, error } = await db.from('bookings').select(notificationFields).eq('id', id).single();
   if (error || !data) return NextResponse.json({ error: 'Booking not found.' }, { status: 404 });
-  const { data: cancelled, error: updateError } = await db.from('bookings').update({ status: 'cancelled' }).eq('id', id).eq('status', 'confirmed').select('id').maybeSingle();
+  if (data.status === 'cancelled') return NextResponse.json({ ok: true, unchanged: true });
+  const { data: cancelled, error: updateError } = await db.from('bookings').update({ status: 'cancelled' }).eq('id', id).eq('status', 'confirmed').eq('start_at', data.start_at).eq('end_at', data.end_at).select('id').maybeSingle();
   if (updateError) return NextResponse.json({ error: 'Could not cancel booking.' }, { status: 500 });
   if (!cancelled) return NextResponse.json({ error: 'Booking is already being changed.' }, { status: 409 });
   if (data.google_event_id) {
-    try { const calendar = await getCalendarClient(); await calendar.events.delete({ calendarId: process.env.GOOGLE_CALENDAR_ID || 'primary', eventId: data.google_event_id }); }
-    catch { await db.from('bookings').update({status:'confirmed'}).eq('id',id); return NextResponse.json({error:'Calendar cancellation failed; booking restored.'},{status:502}); }
+    try {
+      const calendar = await getCalendarClient();
+      try {
+        await calendar.events.delete({ calendarId: process.env.GOOGLE_CALENDAR_ID || 'primary', eventId: data.google_event_id, sendUpdates: 'all' }, { timeout: 20_000, retry: false });
+      } catch (error) { if (!isMissingCalendarEvent(error)) throw error; }
+    } catch {
+      await db.from('bookings').update({status:'confirmed'}).eq('id',id).eq('status', 'cancelled').eq('start_at', data.start_at).eq('end_at', data.end_at);
+      return NextResponse.json({error:'Calendar cancellation failed. Verify the booking before trying again.'},{status:502});
+    }
   }
-  return NextResponse.json({ ok: true });
+  const delivery = await sendBookingEmail({ kind: 'cancelled', bookingId: id, operationId: randomUUID(), fullName: data.full_name, startup: data.startup_name, email: data.email, format: data.format, startsAt: data.start_at, endsAt: data.end_at });
+  const emailSent = delivery.participant && delivery.mentor;
+  return NextResponse.json({ ok: true, emailSent, delivery, ...(emailSent ? {} : { warning: notificationWarning }) });
 }
 
 export async function PATCH(request: NextRequest) {
@@ -44,19 +60,23 @@ export async function PATCH(request: NextRequest) {
   const start = new Date(`${date}T${time}:00-03:00`); const end = new Date(start.getTime() + 60 * 60000);
   if (!Number.isFinite(start.getTime()) || start.getTime() <= Date.now()) return NextResponse.json({ error: 'Choose a future time.' }, { status: 400 });
   const db = getSupabase();
+  const { data: booking, error } = await db.from('bookings').select(notificationFields).eq('id', id).eq('status','confirmed').single();
+  if (error || !booking) return NextResponse.json({ error: 'Booking not found.' }, { status: 404 });
+  if (new Date(booking.start_at).getTime() === start.getTime() && new Date(booking.end_at).getTime() === end.getTime()) return NextResponse.json({ ok: true, unchanged: true });
   const { data: settings, error: settingsError } = await db.from('mentor_settings').select('availability,availability_overrides,blocked_dates,session_buffer_minutes').limit(1).single();
   if (settingsError || !settings) return NextResponse.json({ error: 'Availability temporarily unavailable.' }, { status: 503 });
   if (settings.blocked_dates?.includes(date) || !isAllowedSlot(date,time,settings.availability,settings.session_buffer_minutes,settings.availability_overrides||{})) return NextResponse.json({ error: 'This time is outside configured availability.' }, { status: 409 });
-  const { data: booking, error } = await db.from('bookings').select('google_event_id,start_at,end_at').eq('id', id).eq('status','confirmed').single();
-  if (error || !booking) return NextResponse.json({ error: 'Booking not found.' }, { status: 404 });
-  const calendar = await getCalendarClient();
+  let calendar;
+  try { calendar = await getCalendarClient(); }
+  catch { return NextResponse.json({ error: 'Google Calendar unavailable.' }, { status: 503 }); }
   if (new Date(booking.start_at).getTime() !== start.getTime()) {
-    const { data: conflictingBooking, error: conflictQueryError } = await db.from('bookings').select('id').eq('status','confirmed').neq('id',id).lt('start_at',end.toISOString()).gt('end_at',start.toISOString()).limit(1).maybeSingle();
+    const { data: conflictingBooking, error: conflictQueryError } = await db.from('bookings').select('id').in('status',['pending', 'confirmed']).neq('id',id).lt('start_at',end.toISOString()).gt('end_at',start.toISOString()).limit(1).maybeSingle();
     if (conflictQueryError) return NextResponse.json({ error: 'Could not verify booking conflicts.' }, { status: 500 });
     if (conflictingBooking) return NextResponse.json({ error: 'This time is already reserved.' }, { status: 409 });
     const calendarId = process.env.GOOGLE_CALENDAR_ID || 'primary';
     try {
       const { data: events } = await calendar.events.list({ calendarId, timeMin: start.toISOString(), timeMax: end.toISOString(), singleEvents: true, orderBy: 'startTime', maxResults: 100 });
+      if (!Array.isArray(events.items) || events.nextPageToken) return NextResponse.json({ error: 'Could not safely verify Calendar conflicts.' }, { status: 503 });
       const conflicts = (events.items || []).some(event => {
         if (event.id === booking.google_event_id || event.status === 'cancelled') return false;
         const eventStart = event.start?.dateTime ? new Date(event.start.dateTime).getTime() : event.start?.date ? new Date(`${event.start.date}T00:00:00Z`).getTime() : NaN;
@@ -68,13 +88,28 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: 'Could not verify Google Calendar availability.' }, { status: 502 });
     }
   }
-  const { error: updateError } = await db.from('bookings').update({ start_at: start.toISOString(), end_at: end.toISOString() }).eq('id', id).eq('status', 'confirmed').eq('start_at', booking.start_at);
+  const { data: changed, error: updateError } = await db.from('bookings').update({ start_at: start.toISOString(), end_at: end.toISOString() }).eq('id', id).eq('status', 'confirmed').eq('start_at', booking.start_at).eq('end_at', booking.end_at).select('id').maybeSingle();
   if (updateError) return NextResponse.json({ error: 'This time conflicts with another reservation.' }, { status: updateError.code === '23P01' ? 409 : 503 });
+  if (!changed) return NextResponse.json({ error: 'Booking is already being changed.' }, { status: 409 });
+  let meetUrl = booking.meet_url || null;
+  let linkSaved = true;
   try {
-    if (booking.google_event_id) await calendar.events.patch({ calendarId: process.env.GOOGLE_CALENDAR_ID || 'primary', eventId: booking.google_event_id, requestBody: { start: { dateTime: start.toISOString(), timeZone: 'America/Fortaleza' }, end: { dateTime: end.toISOString(), timeZone: 'America/Fortaleza' } } });
+    if (booking.google_event_id) {
+      const { data: event } = await calendar.events.patch({ calendarId: process.env.GOOGLE_CALENDAR_ID || 'primary', eventId: booking.google_event_id, sendUpdates: 'all', conferenceDataVersion: 1, requestBody: { start: { dateTime: start.toISOString(), timeZone: 'America/Fortaleza' }, end: { dateTime: end.toISOString(), timeZone: 'America/Fortaleza' } } }, { timeout: 20_000, retry: false });
+      meetUrl = event.hangoutLink || event.conferenceData?.entryPoints?.find(point => point.entryPointType === 'video')?.uri || meetUrl;
+    }
   } catch {
-    await db.from('bookings').update({ start_at: booking.start_at, end_at: booking.end_at }).eq('id', id);
+    await db.from('bookings').update({ start_at: booking.start_at, end_at: booking.end_at }).eq('id', id).eq('status', 'confirmed').eq('start_at', start.toISOString()).eq('end_at', end.toISOString());
     return NextResponse.json({ error: 'Calendar update failed. Contact support to reconcile this booking.' }, { status: 502 });
   }
-  return NextResponse.json({ ok: true });
+  if (meetUrl !== booking.meet_url) {
+    try {
+      const { error: linkError } = await db.from('bookings').update({ meet_url: meetUrl }).eq('id', id).eq('status', 'confirmed').eq('start_at', start.toISOString()).eq('end_at', end.toISOString());
+      linkSaved = !linkError;
+    } catch { linkSaved = false; }
+  }
+  const delivery = await sendBookingEmail({ kind: 'rescheduled', bookingId: id, operationId: randomUUID(), fullName: booking.full_name, startup: booking.startup_name, email: booking.email, format: booking.format, startsAt: start.toISOString(), endsAt: end.toISOString(), previousStartsAt: booking.start_at, previousEndsAt: booking.end_at, meetUrl });
+  const emailSent = delivery.participant && delivery.mentor;
+  const warnings = [...(emailSent ? [] : [notificationWarning]), ...(linkSaved ? [] : ['O evento foi reagendado, mas o novo link do Meet não pôde ser salvo no banco. Confira a reserva no Google Calendar.'])];
+  return NextResponse.json({ ok: true, emailSent, delivery, meetUrl, ...(warnings.length ? { warning: warnings.join(' ') } : {}) });
 }

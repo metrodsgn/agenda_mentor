@@ -37,7 +37,7 @@ describe('public availability route', () => {
   it('hides slots held by pending reservations even before Calendar has an event', async () => {
     vi.stubEnv('BOOKING_MODE', 'production');
     vi.stubEnv('GOOGLE_CALENDAR_ID', 'primary');
-    const statuses = vi.fn(() => ({ lt: () => ({ gt: async () => ({ data: [{ start_at: '2027-02-01T12:00:00Z', end_at: '2027-02-01T13:00:00Z' }], error: null }) }) }));
+    const statuses = vi.fn(() => ({ lt: () => ({ gt: async () => ({ data: [{ start_at: '2027-02-01T12:00:00Z', end_at: '2027-02-01T13:00:00Z' }], error: null, count: 1 }) }) }));
     mocks.getSupabase.mockReturnValue({
       rpc: vi.fn().mockResolvedValue({ data: [], error: null }),
       from: (table: string) => table === 'mentor_settings'

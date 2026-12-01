@@ -69,6 +69,7 @@ describe('booking consistency protections', () => {
   beforeEach(() => {
     vi.stubEnv('BOOKING_MODE', 'production');
     vi.stubEnv('BOOKING_TEST_EMAIL', '');
+    vi.stubEnv('MENTOR_EMAIL', '');
     vi.stubEnv('RESEND_FROM', 'noreply@example.test');
     vi.stubEnv('RESEND_API_KEY', 'test-key');
     vi.stubEnv('GOOGLE_CALENDAR_ID', 'primary');
