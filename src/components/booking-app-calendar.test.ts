@@ -11,6 +11,20 @@ import BookingApp from './booking-app';
 
 async function tick(ms = 1) { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); }
 
+function fillRequest(view: ReturnType<typeof render>) {
+    fireEvent.click(view.getByRole('button', { name: /^15 de fevereiro/ }));
+    fireEvent.click(view.getByRole('button', { name: '09:00' }));
+    fireEvent.click(view.getByRole('button', { name: 'Continuar' }));
+    fireEvent.click(view.getByRole('button', { name: /Da ideia ao negócio/ }));
+    fireEvent.click(view.getByRole('button', { name: /Branding e posicionamento/ }));
+    fireEvent.click(view.getByRole('button', { name: 'Continuar' }));
+    fireEvent.change(view.getByLabelText('Nome completo Obrigatório'), { target: { value: 'Ana Maria Souza' } });
+    fireEvent.change(view.getByLabelText('Nome da startup Obrigatório'), { target: { value: 'Startup Teste' } });
+    fireEvent.change(view.getByLabelText('E-mail Obrigatório'), { target: { value: 'ana@example.com' } });
+    fireEvent.change(view.getByLabelText(/WhatsApp/), { target: { value: '+55 (85) 99999-9999' } });
+    fireEvent.click(view.getByRole('checkbox'));
+}
+
 describe('public booking calendar integration', () => {
   let occupied: boolean;
   let failed: boolean;
@@ -56,17 +70,7 @@ describe('public booking calendar integration', () => {
   it('sends a pending request and shows no confirmed status or Meet link before mentor approval', async () => {
     const view = render(createElement(BookingApp));
     await tick();
-    fireEvent.click(view.getByRole('button', { name: /^15 de fevereiro/ }));
-    fireEvent.click(view.getByRole('button', { name: '09:00' }));
-    fireEvent.click(view.getByRole('button', { name: 'Continuar' }));
-    fireEvent.click(view.getByRole('button', { name: /Da ideia ao negócio/ }));
-    fireEvent.click(view.getByRole('button', { name: /Branding e posicionamento/ }));
-    fireEvent.click(view.getByRole('button', { name: 'Continuar' }));
-    fireEvent.change(view.getByLabelText('Nome completo Obrigatório'), { target: { value: 'Ana Maria Souza' } });
-    fireEvent.change(view.getByLabelText('Nome da startup Obrigatório'), { target: { value: 'Startup Teste' } });
-    fireEvent.change(view.getByLabelText('E-mail Obrigatório'), { target: { value: 'ana@example.com' } });
-    fireEvent.change(view.getByLabelText(/WhatsApp/), { target: { value: '+55 (85) 99999-9999' } });
-    fireEvent.click(view.getByRole('checkbox'));
+    fillRequest(view);
     fireEvent.click(view.getByRole('button', { name: 'Enviar solicitação' }));
     await tick();
     expect(view.getByRole('heading', { name: 'Solicitação enviada com sucesso!' })).toBeTruthy();
@@ -77,6 +81,29 @@ describe('public booking calendar integration', () => {
     expect(view.queryByRole('link', { name: /Google Meet/ })).toBeNull();
     const requestCall = fetchMock.mock.calls.find(([url]) => url === '/api/bookings');
     expect(requestCall?.[1]?.body).toContain('"whatsapp":"+5585999999999"');
+  });
+
+  it('deduplicates submission clicks and reuses the identity after a lost response', async () => {
+    const original = fetchMock.getMockImplementation()!;
+    let rejectFirst: (reason: Error) => void = () => {};
+    let calls = 0;
+    fetchMock.mockImplementation(async (url: string, options?: RequestInit) => {
+      if (url !== '/api/bookings') return original(url, options);
+      calls += 1;
+      if (calls === 1) return new Promise((_resolve, reject) => { rejectFirst = reject; });
+      return { ok: true, status: 201, json: async () => ({ delivery: { participant: true, mentor: true } }) };
+    });
+    const view = render(createElement(BookingApp)); await tick(); fillRequest(view);
+    const submit = view.getByRole('button', { name: 'Enviar solicitação' });
+    fireEvent.click(submit); fireEvent.click(submit); await tick();
+    expect(calls).toBe(1);
+    expect((view.getByRole('button', { name: 'Enviando…' }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => { rejectFirst(new Error('Resposta perdida')); });
+    fireEvent.click(view.getByRole('button', { name: 'Enviar solicitação' })); await tick();
+    const submissions = fetchMock.mock.calls.filter(([url]) => url === '/api/bookings');
+    expect(submissions).toHaveLength(2);
+    expect(JSON.parse(submissions[0][1].body).idempotencyKey).toBe(JSON.parse(submissions[1][1].body).idempotencyKey);
+    expect(view.getByRole('heading', { name: 'Solicitação enviada com sucesso!' })).toBeTruthy();
   });
 
   it('removes an exhausted day automatically and clears the indicator after a failed refresh', async () => {

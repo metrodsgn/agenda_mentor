@@ -110,11 +110,11 @@ export async function POST(request: NextRequest) {
     const meetUrl = event.hangoutLink || event.conferenceData?.entryPoints?.find(point => point.entryPointType === 'video')?.uri || null;
     const { data: finalized, error: finalizeError } = await db.rpc('finish_booking_approval', { p_booking_id: id, p_operation_id: operationId, p_google_event_id: eventId, p_meet_url: meetUrl });
     if (finalizeError || finalized !== true) {
-      try { await calendar.events.delete({ calendarId, eventId, sendUpdates: 'all' }, { timeout: 20_000, retry: false }); } catch { /* The deterministic event id remains available for cleanup/reconciliation. */ }
-      await db.from('bookings').update({ pending_cleanup_required: true }).eq('id', id).eq('status', 'cancelled');
+      // An uncertain response may have committed, or another lease may now own
+      // this deterministic event. Only terminal-row reconciliation may delete it.
       await db.rpc('release_booking_approval', { p_booking_id: id, p_operation_id: operationId, p_failed: false });
       invalidateMonthlyAvailabilityCache();
-      return jsonError('A aprovação não foi concluída no banco. O evento foi reconciliado e a solicitação continua aguardando análise, se ainda válida.', 503);
+      return jsonError('A aprovação não foi concluída no banco. Consulte o estado atualizado no painel antes de tentar novamente.', 503);
     }
     invalidateMonthlyAvailabilityCache();
     const delivery = await sendBookingEmail({ kind: 'approved', bookingId: id, operationId: `approved-${id}`, fullName: booking.full_name, startup: booking.startup_name, email: booking.email, format: booking.format, startsAt: booking.start_at, endsAt: booking.end_at, meetUrl, priority1: AXES.find(axis => axis.id === booking.priority_1)?.title, priority2: AXES.find(axis => axis.id === booking.priority_2)?.title });
@@ -123,11 +123,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ ok: true, approvalStatus: 'approved', meetUrl, emailAccepted, delivery, ...(emailAccepted ? {} : { warning: notificationWarning }) });
   } catch (error) {
     await db.rpc('release_booking_approval', { p_booking_id: id, p_operation_id: operationId, p_failed: true });
-    const eventIdToDelete = eventId;
-    if (eventIdToDelete && calendar) {
-      try { await calendar.events.delete({ calendarId: process.env.GOOGLE_CALENDAR_ID || 'primary', eventId: eventIdToDelete, sendUpdates: 'all' }, { timeout: 20_000, retry: false }); }
-      catch { await db.from('bookings').update({ pending_cleanup_required: true }).eq('id', id).eq('status', 'cancelled'); }
-    }
+    // Preserve the deterministic event for a retry. Rejection/expiration owns
+    // durable cleanup; an expired worker must never delete a newer worker's event.
     invalidateMonthlyAvailabilityCache();
     const message = error instanceof Error ? error.message : 'Could not complete approval.';
     const status = /availability|conflict|no longer available|expired/i.test(message) ? 409 : 503;

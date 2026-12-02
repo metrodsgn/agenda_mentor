@@ -112,11 +112,10 @@ export async function POST(request: NextRequest) {
   }
   invalidateMonthlyAvailabilityCache();
 
-  const axes = AXES.map(axis => axis.id === input.priority1 || axis.id === input.priority2 ? axis.title : null).filter(Boolean);
   const delivery = await sendBookingEmail({
     kind: 'requested', bookingId: booking.id, operationId: input.idempotencyKey, fullName: input.fullName,
     startup: input.startup, email: input.email, whatsapp: input.whatsapp, format: input.format, startsAt: start.toISOString(), endsAt: end.toISOString(),
-    priority1: axes[0] || undefined, priority2: axes[1] || undefined, challenge: input.challenge,
+    priority1: AXES.find(axis => axis.id === input.priority1)?.title, priority2: AXES.find(axis => axis.id === input.priority2)?.title, challenge: input.challenge,
   });
   const emailAccepted = delivery.participant && delivery.mentor;
   if (emailAccepted) {

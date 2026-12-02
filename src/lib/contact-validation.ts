@@ -8,6 +8,7 @@ const VALID_DDDS = new Set([
 ]);
 
 export function normalizeBrazilianMobile(value: string): string | null {
+  if (/[\p{L}]/u.test(value)) return null;
   let digits = value.replace(/\D/g, '');
   if (digits.startsWith('0055')) digits = digits.slice(4);
   else if (digits.startsWith('55') && digits.length >= 12) digits = digits.slice(2);
@@ -41,11 +42,11 @@ export function formatBrazilianMobile(value: string): string {
 }
 
 
-export const fullNameSchema = z.string().trim().transform(value => value.replace(/\s+/g, ' ')).pipe(z.string().min(2).max(120).refine(value => {
+export const fullNameSchema = z.string().trim().transform(value => value.replace(/\s+/g, ' ')).pipe(z.string().min(2, 'Informe seu nome completo.').max(120, 'Use até 120 caracteres no nome.').refine(value => {
   return /\p{L}/u.test(value) && !/[\p{C}\p{S}]/u.test(value) && value.split(' ').length >= 2;
 }, 'Informe seu nome completo.'));
 
-export const startupNameSchema = z.string().trim().min(2).max(120).refine(value => /[\p{L}\p{N}]/u.test(value) && !/[\p{C}]/u.test(value), 'Informe o nome da sua startup.');
+export const startupNameSchema = z.string().trim().transform(value => value.replace(/\s+/g, ' ')).pipe(z.string().min(2, 'Informe o nome da sua startup.').max(120, 'Use até 120 caracteres na startup.').refine(value => /[\p{L}\p{N}]/u.test(value) && !/[\p{C}]/u.test(value), 'Informe o nome da sua startup.'));
 export const emailSchema = z.string().trim().max(254).email('Digite um endereço de e-mail válido.').transform(value => value.toLowerCase());
 export const brazilianMobileSchema = z.string().transform(normalizeBrazilianMobile).refine((value): value is string => value !== null, 'Informe um WhatsApp válido com DDD.');
 

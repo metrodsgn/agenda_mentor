@@ -200,4 +200,46 @@ describe('mentor approval workflow', () => {
     expect(calendarClient.events.insert).not.toHaveBeenCalled();
     expect(mocks.send).not.toHaveBeenCalled();
   });
+  it('never deletes a deterministic event when finalization has an uncertain database response', async () => {
+    store = createStore({ initial: baseBooking }); mocks.getSupabase.mockReturnValue(store.db);
+    const original = store.rpc.getMockImplementation()!;
+    store.rpc.mockImplementation(async (name, args = {}) => {
+      if (name === 'finish_booking_approval') {
+        await original(name, args); // The commit succeeds but its response is lost.
+        return { data: null, error: { message: 'connection interrupted' } } as never;
+      }
+      return original(name, args);
+    });
+    expect((await decideBooking(adminRequest('approve'))).status).toBe(503);
+    expect(store.state()).toMatchObject({ status: 'confirmed', approval_status: 'approved' });
+    expect(calendarClient.events.delete).not.toHaveBeenCalled();
+  });
+
+  it('keeps the event intact when an older lease fails after another operation takes ownership', async () => {
+    store = createStore({ initial: baseBooking }); mocks.getSupabase.mockReturnValue(store.db);
+    calendarClient.events.insert.mockImplementation(async () => {
+      Object.assign(store.state()!, { approval_operation_id: 'new-operation', status: 'confirmed', approval_status: 'approved' });
+      return { data: { id: idempotencyKey.replaceAll('-', ''), hangoutLink: 'https://meet.google.com/abc-defg-hij' } };
+    });
+    expect((await decideBooking(adminRequest('approve'))).status).toBe(503);
+    expect(store.state()).toMatchObject({ status: 'confirmed', approval_operation_id: 'new-operation' });
+    expect(calendarClient.events.delete).not.toHaveBeenCalled();
+  });
+
+  it('recovers an existing deterministic event without creating another one', async () => {
+    store = createStore({ initial: baseBooking }); mocks.getSupabase.mockReturnValue(store.db);
+    calendarClient.events.get.mockResolvedValue({ data: { id: idempotencyKey.replaceAll('-', ''), hangoutLink: 'https://meet.google.com/abc-defg-hij' } } as never);
+    expect((await decideBooking(adminRequest('approve'))).status).toBe(200);
+    expect(calendarClient.events.insert).not.toHaveBeenCalled();
+    expect(calendarClient.events.delete).not.toHaveBeenCalled();
+  });
+
+  it('approves in-person sessions without requesting a Google Meet conference', async () => {
+    store = createStore({ initial: { ...baseBooking, format: 'presencial' } }); mocks.getSupabase.mockReturnValue(store.db);
+    expect((await decideBooking(adminRequest('approve'))).status).toBe(200);
+    const parameters = calendarClient.events.insert.mock.calls[0] as unknown as [{ conferenceDataVersion: number; requestBody: { conferenceData?: unknown } }];
+    expect(parameters[0].conferenceDataVersion).toBe(0);
+    expect(parameters[0].requestBody.conferenceData).toBeUndefined();
+  });
+
 });

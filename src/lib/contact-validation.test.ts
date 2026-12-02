@@ -5,7 +5,7 @@ describe('contact field validation and normalization', () => {
   it.each(['(85) 99999-9999', '85999999999', '+55 (85) 99999-9999', '5585999999999'])('normalizes Brazilian mobile %s to E.164', value => {
     expect(normalizeBrazilianMobile(value)).toBe('+5585999999999');
   });
-  it.each(['123', '8599999999', '00999999999', '20999999999', '85888888888', '00999999999'])('rejects incomplete or invalid WhatsApp %s', value => {
+  it.each(['123', '8599999999', '00999999999', '20999999999', '85888888888', '00999999999', 'abc85999999999'])('rejects incomplete or invalid WhatsApp %s', value => {
     expect(normalizeBrazilianMobile(value)).toBeNull();
   });
   it('maps the cursor by digit count after applying a mask', () => {
@@ -18,7 +18,8 @@ describe('contact field validation and normalization', () => {
   it('normalizes and validates participant names and startup names', () => {
     expect(fullNameSchema.safeParse('  Ana  Maria d’Ávila  ').success).toBe(true);
     expect(fullNameSchema.safeParse('Ana').success).toBe(false);
-    expect(startupNameSchema.safeParse('3M Saúde & Co.').success).toBe(true);
+    expect(startupNameSchema.parse(' 3M  Saúde & Co. ')).toBe('3M Saúde & Co.');
+    expect(fullNameSchema.parse(' Ana  Maria d’Ávila ')).toBe('Ana Maria d’Ávila');
   });
   it('trims and lowercases valid email, and only suggests known domain corrections', () => {
     expect(emailSchema.parse(' Founder@Example.com ')).toBe('founder@example.com');
