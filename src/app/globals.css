@@ -2191,7 +2191,8 @@ body:has(.booking-wrap .axis-step) {
   .booking-wrap .schedule-continue.flow-button { min-width: 0; width: 100%; }
 }
 @media (max-width: 759px) {
-  .booking-wrap .page-intro { padding-bottom: 54px; }
+  .booking-wrap .page-intro { flex-direction: column; align-items: center; gap: 16px; padding-bottom: 0; }
+  .booking-wrap .page-intro .mentor-mark { position: static; align-self: flex-end; flex-shrink: 0; margin: 0 12px 0 0; }
 }
 @media (max-width: 700px) {
   .admin-booking { min-width: 0; }
@@ -2203,4 +2204,35 @@ body:has(.booking-wrap .axis-step) {
   .step-actions { align-items: stretch; }
   .step-actions .flow-button { min-height: 48px; }
   .modal-actions { flex-direction: column-reverse; }
+}
+
+/* Let mobile pages grow when cards, browser chrome or the keyboard reduce space. */
+@media (max-width: 900px), (max-height: 600px) {
+  html { scroll-padding-bottom: 112px; }
+  html:has(.booking-wrap .axis-step),
+  body:has(.booking-wrap .axis-step),
+  html:has(.booking-wrap .confirm-layout),
+  body:has(.booking-wrap .confirm-layout) { height: auto; overflow: auto; }
+  .booking-wrap:has(.axis-step),
+  .booking-wrap:has(.confirm-layout) { height: auto; min-height: 100dvh !important; overflow: visible; }
+  .booking-wrap .axis-step { height: auto !important; overflow: visible; }
+  .booking-wrap .confirm-layout { grid-template-columns: minmax(0, 1fr) !important; }
+  .booking-wrap .axis-cards .challenge-field textarea { height: auto; min-height: 96px; overflow-y: auto; }
+  .booking-wrap .step-actions.sticky-actions { padding-bottom: max(14px, env(safe-area-inset-bottom)) !important; }
+  .booking-wrap input,
+  .booking-wrap textarea,
+  .login-wrap input,
+  .admin-wrap input,
+  .admin-wrap select,
+  .admin-wrap textarea,
+  .admin-modal input,
+  .admin-modal select { font-size: 16px !important; }
+  .admin-modal { max-height: calc(100dvh - 32px); scroll-padding-block: 16px; }
+  .admin-wrap .admin-booking { grid-template-columns: 48px minmax(0, 1fr); align-items: start; }
+  .admin-wrap .admin-booking .booking-info { min-width: 0; overflow-wrap: anywhere; }
+  .admin-wrap .admin-booking .booking-date { align-self: start; }
+  .admin-wrap .admin-booking .booking-actions { grid-column: 1 / -1; justify-content: flex-start; }
+  .admin-wrap .admin-hours-calendar-head { flex-direction: column; align-items: stretch; }
+  .admin-wrap .admin-hours-calendar-head h3 { position: static; transform: none; white-space: normal; }
+  .admin-wrap .admin-hours-calendar-head > div { justify-content: space-between; }
 }
