@@ -45,7 +45,7 @@ describe('public calendar available-day indicators', () => {
 
   it('does not show availability while loading or after a failed refresh', () => {
     const view = render(createElement(BookingCalendar, { ...base, loading: true }));
-    expect(view.getByRole('status').textContent).toContain('Consultando');
+    expect(view.getByRole('status').textContent).toContain('Carregando horários');
     expect(view.container.querySelectorAll('.public-day-indicator')).toHaveLength(0);
     view.rerender(createElement(BookingCalendar, { ...base, error: 'Consulta indisponível' }));
     expect(view.getByRole('status').textContent).toContain('Consulta indisponível');

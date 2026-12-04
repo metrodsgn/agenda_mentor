@@ -14,6 +14,7 @@ type BookingDetails = {
   startsAt: string;
   endsAt: string;
   meetUrl?: string | null;
+  presencialAddress?: string | null;
   priority1?: string;
   priority2?: string;
   challenge?: string;
@@ -70,6 +71,7 @@ export function buildBookingEmail(input: BookingEmail, recipientRole: 'participa
     ...(previous ? [`Horário anterior: ${previous}`] : []), `${label}: ${current}`,
     `Fuso horário: ${TZ} (UTC−03:00).`, `Formato: ${input.format === 'online' ? 'Online' : 'Presencial'}.`,
     ...(input.priority1 ? [`Eixo principal: ${input.priority1}`] : []), ...(input.priority2 ? [`Eixo complementar: ${input.priority2}`] : []),
+    ...(input.format === 'presencial' ? [`Local: ${input.presencialAddress || 'A confirmar com o mentor'}`] : []),
     ...(recipientRole === 'mentor' && input.kind === 'requested' ? [`E-mail: ${input.email}`, ...(input.whatsapp ? [`WhatsApp: ${input.whatsapp}`] : []), 'Status: Aguardando aprovação.'] : []),
     ...(input.challenge ? [`Desafio: ${input.challenge}`] : []), ...(input.kind === 'rejected' && input.decisionNote ? [`Motivo informado pelo mentor: ${input.decisionNote}`] : []),
     ...(link ? [`Google Meet: ${link}`] : []),
@@ -93,6 +95,7 @@ ${input.kind === 'rejected' && input.decisionNote ? `<p style="font-size:14px;li
 ${input.kind === 'requested' && recipientRole === 'mentor' ? `<p style="margin:28px 0"><a href="${escapeHtml(process.env.APP_URL || '')}/admin" style="display:inline-block;padding:16px 24px;background:#0a0a0a;color:#ffffff;text-decoration:none;font-size:15px;font-weight:700">Analisar solicitação</a></p>` : ''}
 ${previous ? `<div style="padding:16px 0;border-top:1px solid #d9dad6"><p style="margin:0 0 8px;font-size:12px;color:#626262;text-transform:uppercase;letter-spacing:1px">Horário anterior</p><p style="margin:0;line-height:1.6;font-size:16px">${escapeHtml(previous)}</p></div>` : ''}
 <div style="padding:20px;background:#eeefec;border-left:3px solid #ed2129"><p style="margin:0 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:1px">${label}</p><p style="margin:0;font-size:17px;font-weight:700;line-height:1.6">${escapeHtml(current)}</p><p style="margin:12px 0 0;color:#626262;font-size:13px">America/Fortaleza (UTC−03:00) · ${input.format === 'online' ? 'Online' : 'Presencial'}</p></div>
+${input.format === 'presencial' ? `<p style="font-size:14px;line-height:1.6;color:#626262"><strong>Local:</strong> ${escapeHtml(input.presencialAddress || 'A confirmar com o mentor')}</p>` : ''}
 ${link ? `<p style="margin:28px 0"><a href="${escapeHtml(link)}" style="display:inline-block;padding:16px 24px;background:#0a0a0a;color:#ffffff;text-decoration:none;font-size:15px;font-weight:700">Acessar Google Meet ↗</a></p><p style="font-size:12px;color:#626262;word-break:break-all">Ou copie o link: <a href="${escapeHtml(link)}" style="color:#0a0a0a">${escapeHtml(link)}</a></p>` : ''}
 ${['requested','rejected','expired'].includes(input.kind) ? '' : '<p style="margin:28px 0 0;font-size:13px;line-height:1.6;color:#626262">A atualização do Google Calendar pode chegar em uma mensagem separada.</p>'}</td></tr>
 <tr><td style="padding:24px 40px;border-top:1px solid #d9dad6;color:#626262;font-size:12px;line-height:1.6">Metro Design · Mentoria<br>Mensagem sobre seu agendamento.</td></tr></table>

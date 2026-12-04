@@ -1,6 +1,7 @@
 'use client';
 
 import type { AvailableDays } from '@/lib/calendar-month';
+import { NoticeAlert } from '@/components/ui/notice-alert';
 
 type Props = {
   month: Date;
@@ -41,9 +42,7 @@ export function BookingCalendar({ month, selectedDate, days, now, loading, error
       })}
     </div>
     <p className="public-calendar-legend muted"><span className="public-calendar-legend-mark" aria-hidden="true" />Dias com horários disponíveis</p>
-    <div className="public-calendar-status muted" role="status" aria-live="polite">
-      {loading ? 'Consultando disponibilidade…' : error ? <>{error} <button type="button" onClick={onRetry}>Tentar novamente</button></> : ''}
-    </div>
+    {loading ? <div className="public-calendar-status muted" role="status">Carregando horários…</div> : error ? <NoticeAlert tone="destructive" title="Não foi possível carregar o calendário" description={error} compact><button type="button" onClick={onRetry}>Tentar novamente</button></NoticeAlert> : null}
     <p className="calendar-timezone muted">Horário de Fortaleza (GMT−3)</p>
   </div>;
 }

@@ -18,7 +18,7 @@ const schema = z.object({
   idempotencyKey: z.string().uuid(), date: z.string().refine(isValidIsoDate), time: z.string().refine(isValidClockTime),
   format: z.enum(['online','presencial']), priority1: z.enum(AXES.map(a=>a.id) as [string,...string[]]), priority2: z.enum(AXES.map(a=>a.id) as [string,...string[]]),
   challenge: z.string().trim().max(500).optional(), fullName: fullNameSchema, startup: startupNameSchema,
-  email: emailSchema, whatsapp: brazilianMobileSchema, privacy: z.literal(true),
+  email: emailSchema, whatsapp: brazilianMobileSchema.optional().or(z.literal('')), privacy: z.literal(true),
 });
 
 const calendarId = () => process.env.GOOGLE_CALENDAR_ID || 'primary';
@@ -59,7 +59,7 @@ export async function POST(request: NextRequest) {
   const start = new Date(`${input.date}T${input.time}:00-03:00`);
   const end = new Date(start.getTime() + 60 * 60000);
   if (!Number.isFinite(start.getTime()) || start.getTime() <= Date.now()) return jsonError('Horário inválido ou passado.', 400);
-  const fingerprint = createHash('sha256').update(JSON.stringify({ ...input, whatsapp: input.whatsapp })).digest('hex');
+  const fingerprint = createHash('sha256').update(JSON.stringify({ ...input, whatsapp: input.whatsapp || '' })).digest('hex');
   const { data: prior, error: priorError } = await db.from('bookings').select('id,status,approval_status,meet_url,request_fingerprint,approval_expires_at,request_email_accepted,created_at').eq('idempotency_key', input.idempotencyKey).maybeSingle();
   if (priorError) return jsonError('Não foi possível verificar a solicitação.', 503);
   if (prior) {
@@ -67,7 +67,7 @@ export async function POST(request: NextRequest) {
     if (prior.approval_status === 'awaiting_approval') {
       let delivery = { participant: prior.request_email_accepted === true, mentor: prior.request_email_accepted === true };
       if (!prior.request_email_accepted) {
-        delivery = await sendBookingEmail({ kind: 'requested', bookingId: prior.id, operationId: input.idempotencyKey, fullName: input.fullName, startup: input.startup, email: input.email, whatsapp: input.whatsapp, format: input.format, startsAt: start.toISOString(), endsAt: end.toISOString(), priority1: AXES.find(axis=>axis.id===input.priority1)?.title, priority2: AXES.find(axis=>axis.id===input.priority2)?.title, challenge: input.challenge });
+        delivery = await sendBookingEmail({ kind: 'requested', bookingId: prior.id, operationId: input.idempotencyKey, fullName: input.fullName, startup: input.startup, email: input.email, whatsapp: input.whatsapp || undefined, format: input.format, startsAt: start.toISOString(), endsAt: end.toISOString(), priority1: AXES.find(axis=>axis.id===input.priority1)?.title, priority2: AXES.find(axis=>axis.id===input.priority2)?.title, challenge: input.challenge });
         if (delivery.participant && delivery.mentor) await db.from('bookings').update({ request_email_accepted: true }).eq('id', prior.id).eq('approval_status', 'awaiting_approval');
       }
       return NextResponse.json({ id: prior.id, approvalStatus: 'awaiting_approval', expiresAt: prior.approval_expires_at, emailAccepted: delivery.participant && delivery.mentor, delivery }, { status: 202 });
@@ -81,8 +81,9 @@ export async function POST(request: NextRequest) {
     calendar = await getCalendarClient();
     if (!await reconcileAbandonedBookings(db, calendar)) return jsonError('A agenda está temporariamente indisponível.', 503);
   } catch { return jsonError('A agenda está temporariamente indisponível.', 503); }
-  const { data: settings, error: settingsError } = await db.from('mentor_settings').select('availability,availability_overrides,blocked_dates,session_buffer_minutes').limit(1).single();
+  const { data: settings, error: settingsError } = await db.from('mentor_settings').select('availability,availability_overrides,blocked_dates,session_buffer_minutes,presencial_address').limit(1).single();
   if (settingsError || !settings) return jsonError('A disponibilidade está temporariamente indisponível.', 503);
+  if (input.format === 'presencial' && !(settings.presencial_address || process.env.PRESENCIAL_ADDRESS || '').trim()) return jsonError('O local presencial ainda não está configurado. Escolha Online ou entre em contato com o mentor.', 409);
   const bufferMinutes = settings.session_buffer_minutes ?? 0;
   if (settings.blocked_dates?.includes(input.date) || !isAllowedSlot(input.date, input.time, settings.availability, bufferMinutes, settings.availability_overrides || {})) return jsonError('Esse horário está fora da disponibilidade configurada.', 409);
   const { data: existing, error: existingError } = await db.from('bookings').select('id').in('status', ['pending', 'confirmed']).lt('start_at', end.toISOString()).gt('end_at', start.toISOString()).limit(1);
@@ -100,7 +101,7 @@ export async function POST(request: NextRequest) {
   const approvalExpiresAt = new Date(Math.min(configuredExpiry.getTime(), start.getTime()));
   const { data: booking, error: insertError } = await db.from('bookings').insert({
     start_at: start.toISOString(), end_at: end.toISOString(), full_name: input.fullName, startup_name: input.startup,
-    email: input.email, whatsapp: input.whatsapp, format: input.format, priority_1: input.priority1, priority_2: input.priority2,
+    email: input.email, whatsapp: input.whatsapp || '', format: input.format, priority_1: input.priority1, priority_2: input.priority2,
     challenge: input.challenge || null, consent_at: new Date().toISOString(), consent_version: '2.0',
     idempotency_key: input.idempotencyKey, request_fingerprint: fingerprint, status: 'pending',
     approval_status: 'awaiting_approval', provisioning_status: 'not_started', approval_expires_at: approvalExpiresAt.toISOString(),
@@ -114,8 +115,9 @@ export async function POST(request: NextRequest) {
 
   const delivery = await sendBookingEmail({
     kind: 'requested', bookingId: booking.id, operationId: input.idempotencyKey, fullName: input.fullName,
-    startup: input.startup, email: input.email, whatsapp: input.whatsapp, format: input.format, startsAt: start.toISOString(), endsAt: end.toISOString(),
+    startup: input.startup, email: input.email, whatsapp: input.whatsapp || undefined, format: input.format, startsAt: start.toISOString(), endsAt: end.toISOString(),
     priority1: AXES.find(axis => axis.id === input.priority1)?.title, priority2: AXES.find(axis => axis.id === input.priority2)?.title, challenge: input.challenge,
+    presencialAddress: input.format === 'presencial' ? settings.presencial_address || process.env.PRESENCIAL_ADDRESS : undefined,
   });
   const emailAccepted = delivery.participant && delivery.mentor;
   if (emailAccepted) {

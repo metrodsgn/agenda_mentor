@@ -61,7 +61,7 @@ describe('public booking calendar integration', () => {
     fireEvent.click(view.getByRole('button', { name: 'Próximo mês' }));
     await tick();
     expect(view.getByRole('button', { name: /^15 de março/ })).toBeTruthy();
-    expect(view.getByText('Selecione uma data')).toBeTruthy();
+    expect(view.getByText('Selecione um dia para ver os horários')).toBeTruthy();
     expect(fetchMock.mock.calls.filter(([url]) => url.startsWith('/api/availability')).map(([url]) => url)).toEqual([
       '/api/availability?month=2027-02', '/api/availability?month=2027-03',
     ]);

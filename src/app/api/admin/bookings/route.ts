@@ -70,7 +70,7 @@ export async function POST(request: NextRequest) {
   let calendar: Awaited<ReturnType<typeof getCalendarClient>> | null = null;
   try {
     calendar = await getCalendarClient();
-    const { data: settings, error: settingsError } = await db.from('mentor_settings').select('availability,availability_overrides,blocked_dates,session_buffer_minutes').limit(1).single();
+    const { data: settings, error: settingsError } = await db.from('mentor_settings').select('availability,availability_overrides,blocked_dates,session_buffer_minutes,presencial_address').limit(1).single();
     const date = new Date(booking.start_at).toLocaleDateString('en-CA', { timeZone: TZ });
     const time = new Date(booking.start_at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: TZ });
     if (settingsError || !settings || !isValidIsoDate(date) || !isValidClockTime(time) || settings.blocked_dates?.includes(date) || !isAllowedSlot(date, time, settings.availability, settings.session_buffer_minutes ?? 0, settings.availability_overrides || {})) throw new Error('Availability no longer permits this request.');
@@ -117,7 +117,7 @@ export async function POST(request: NextRequest) {
       return jsonError('A aprovação não foi concluída no banco. Consulte o estado atualizado no painel antes de tentar novamente.', 503);
     }
     invalidateMonthlyAvailabilityCache();
-    const delivery = await sendBookingEmail({ kind: 'approved', bookingId: id, operationId: `approved-${id}`, fullName: booking.full_name, startup: booking.startup_name, email: booking.email, format: booking.format, startsAt: booking.start_at, endsAt: booking.end_at, meetUrl, priority1: AXES.find(axis => axis.id === booking.priority_1)?.title, priority2: AXES.find(axis => axis.id === booking.priority_2)?.title });
+    const delivery = await sendBookingEmail({ kind: 'approved', bookingId: id, operationId: `approved-${id}`, fullName: booking.full_name, startup: booking.startup_name, email: booking.email, format: booking.format, startsAt: booking.start_at, endsAt: booking.end_at, meetUrl, presencialAddress: booking.format === 'presencial' ? settings.presencial_address || process.env.PRESENCIAL_ADDRESS : undefined, priority1: AXES.find(axis => axis.id === booking.priority_1)?.title, priority2: AXES.find(axis => axis.id === booking.priority_2)?.title });
     const emailAccepted = delivery.participant && delivery.mentor;
     if (emailAccepted) await db.from('bookings').update({ decision_email_accepted: true, email_sent: true }).eq('id', id).eq('approval_status', 'approved');
     return NextResponse.json({ ok: true, approvalStatus: 'approved', meetUrl, emailAccepted, delivery, ...(emailAccepted ? {} : { warning: notificationWarning }) });
@@ -182,7 +182,7 @@ export async function PATCH(request: NextRequest) {
   const { data: booking, error } = await db.from('bookings').select(notificationFields).eq('id', id).eq('status','confirmed').eq('approval_status','approved').single();
   if (error || !booking) return jsonError('Booking not found.', 404);
   if (new Date(booking.start_at).getTime() === start.getTime() && new Date(booking.end_at).getTime() === end.getTime()) return NextResponse.json({ ok: true, unchanged: true });
-  const { data: settings, error: settingsError } = await db.from('mentor_settings').select('availability,availability_overrides,blocked_dates,session_buffer_minutes').limit(1).single();
+  const { data: settings, error: settingsError } = await db.from('mentor_settings').select('availability,availability_overrides,blocked_dates,session_buffer_minutes,presencial_address').limit(1).single();
   if (settingsError || !settings) return jsonError('Availability temporarily unavailable.', 503);
   if (settings.blocked_dates?.includes(date) || !isAllowedSlot(date,time,settings.availability,settings.session_buffer_minutes,settings.availability_overrides||{})) return jsonError('This time is outside configured availability.', 409);
   let calendar;
